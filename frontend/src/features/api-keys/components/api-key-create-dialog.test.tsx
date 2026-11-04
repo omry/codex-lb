@@ -274,4 +274,80 @@ describe("ApiKeyCreateDialog", () => {
     expect(await screen.findByRole("button", { name: "All accounts" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "1 account selected" })).not.toBeInTheDocument();
   });
+
+  it("shows the automatic Daybreak routing checkbox unchecked by default", () => {
+    renderWithProviders(
+      <ApiKeyCreateDialog
+        open
+        busy={false}
+        onOpenChange={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("checkbox", { name: "Automatic Daybreak routing" })).not.toBeChecked();
+  });
+
+  it("submits the automatic Daybreak routing checkbox value", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+
+    renderWithProviders(
+      <ApiKeyCreateDialog
+        open
+        busy={false}
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    await user.type(screen.getByLabelText("Name"), "Codex key");
+    await user.click(screen.getByRole("checkbox", { name: "Automatic Daybreak routing" }));
+    await user.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+    });
+
+    expect(onSubmit.mock.calls[0][0].automaticDaybreakRouting).toBe(true);
+  });
+
+  it("resets the automatic Daybreak routing checkbox when the dialog is dismissed", async () => {
+    const user = userEvent.setup();
+    const onOpenChange = vi.fn();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+
+    const { rerender } = renderWithProviders(
+      <ApiKeyCreateDialog
+        open
+        busy={false}
+        onOpenChange={onOpenChange}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const checkbox = screen.getByRole("checkbox", { name: "Automatic Daybreak routing" });
+    await user.click(checkbox);
+    expect(checkbox).toBeChecked();
+
+    rerender(
+      <ApiKeyCreateDialog
+        open={false}
+        busy={false}
+        onOpenChange={onOpenChange}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    rerender(
+      <ApiKeyCreateDialog
+        open
+        busy={false}
+        onOpenChange={onOpenChange}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(screen.getByRole("checkbox", { name: "Automatic Daybreak routing" })).not.toBeChecked();
+  });
 });

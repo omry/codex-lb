@@ -2053,7 +2053,11 @@ class _WebSocketMixin:
                                 reject_capability_signal_outside_response_create(
                                     api_key=api_key,
                                     client_metadata=payload.get("client_metadata"),
-                                    client_metadata_values=_websocket_capability_metadata_values(payload),
+                                    client_metadata_values=_websocket_capability_metadata_values(
+                                        payload,
+                                        validate_native_programs=bool(api_key and api_key.automatic_daybreak_routing),
+                                    ),
+                                    request_payload=payload,
                                 )
                             except ProxyResponseError as exc:
                                 async with client_send_lock:
@@ -3164,7 +3168,11 @@ class _WebSocketMixin:
             api_key=refreshed_api_key,
             client_metadata=raw_client_metadata,
             header_values=capability_header_values,
-            client_metadata_values=_websocket_capability_metadata_values(payload),
+            client_metadata_values=_websocket_capability_metadata_values(
+                payload,
+                validate_native_programs=bool(refreshed_api_key and refreshed_api_key.automatic_daybreak_routing),
+            ),
+            request_payload=payload,
         )
         validate_top_level_compaction_trigger_input_shape(payload)
         responses_payload = normalize_responses_request_payload(
