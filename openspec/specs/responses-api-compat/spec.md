@@ -10933,3 +10933,9 @@ For an opted-in authenticated key, Responses WebSocket, HTTP Responses and compa
 #### Scenario: Equivalent HTTP paths
 - **WHEN** a Daybreak request uses a supported Responses alias or a trailing slash on Responses or compact
 - **THEN** the same native eligibility and forwarding contract applies
+
+#### Scenario: API-key enforced Daybreak model
+- **WHEN** an enabled key enforces `gpt-daybreak-blue-latest` on a generic Responses or compact request
+- **THEN** selection and retries MUST require Trusted Cyber eligibility within the key scope
+- **AND** an explicit native `standard` selector MUST fail as a conflict before dispatch
+- **AND** unrelated WebSocket control frames without selectors MUST retain their existing behavior

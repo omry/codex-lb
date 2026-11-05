@@ -9,11 +9,17 @@
 - [x] 2.5 Update normative specs, context and client documentation.
 
 ## 3. Verify and ship
-- [x] 3.1 Complete routing, replay, eligibility and migration regression checks, lint/type and OpenSpec validation.
-- [x] 3.2 Build a distinct fork wheel with dashboard assets and unchanged dependency pins.
-- [ ] 3.3 Publish the tested fork patch and prepare a pinned deployment with rollback.
-- [ ] 3.4 Deploy and verify real client acceptance through the existing proxy with one all-accounts key.
+- [x] 3.1 Complete initial routing, replay, eligibility and migration regression checks, lint/type and OpenSpec validation.
+- [x] 3.2 Build the initial fork wheel with dashboard assets and unchanged dependency pins.
+- [ ] 3.3 Validate the final candidate after the separately approved minimum security dependency updates.
+- [ ] 3.4 Rebuild final wheel/source artifacts from the reviewed commit and verify code, assets and the approved dependency delta.
+- [ ] 3.5 Publish the tested fork patch and prepare a pinned deployment with rollback.
+- [ ] 3.6 Deploy and verify real client acceptance through the existing proxy with one all-accounts key.
 
 ## Verification notes
 
-The deployment baseline is v1.25.0-beta.9. Migration topology passes against that release. Full local CI passed frontend lint/type/build and 1572 tests, then stopped at the migration guard against newer origin/main. An upstream PR requires a port onto current main. HTTP extension checks: 45 public-path cases, 106 existing HTTP API cases, and 265 compact/security/replay cases passed. A broad routing run had only four compact trailing-slash failures; aliases were added and those cases now pass.
+The fork targets v1.25.0-beta.9. The migration graph passes against that release. Routing repairs passed retained independent review; dashboard validation passed 1572 tests in 179 files. These checks preceded the security dependency update.
+
+Full validation found security advisories in the unchanged release dependencies. The owner approved minimum security updates as a separate commit. Final validation and the final pinned artifact rebuild remain pending for that updated candidate. The initial wheel is historical evidence and must not be deployed for the updated source.
+
+An upstream submission would require a separate port to current main.

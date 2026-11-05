@@ -12094,6 +12094,8 @@ def test_backend_responses_websocket_grouped_anonymous_stale_anchor_persists_dia
         "native_program",
         "native_standard",
         "legacy_model",
+        "enforced_legacy_model",
+        "enforced_legacy_disabled",
         "native_disabled",
         "ordinary",
     ],
@@ -12104,11 +12106,16 @@ def test_backend_responses_websocket_trusted_capability_routes_before_first_acco
     capability_carrier,
 ):
     api_key = _capability_test_api_key("key_ws_capability_upfront")
-    if capability_carrier == "native_disabled":
+    if capability_carrier in {"enforced_legacy_model", "enforced_legacy_disabled"}:
+        api_key = dataclasses.replace(api_key, enforced_model="gpt-daybreak-blue-latest")
+    if capability_carrier in {"native_disabled", "enforced_legacy_disabled"}:
         api_key = dataclasses.replace(api_key, automatic_daybreak_routing=False)
     cyber_upstream = _SequencedUpstreamWebSocket(
         [],
-        deferred_message_batches=[_websocket_response_batch("resp_ws_capability_upfront")],
+        deferred_message_batches=[
+            _websocket_response_batch("resp_ws_capability_upfront"),
+            _websocket_response_batch("resp_ws_capability_reuse"),
+        ],
     )
     selection_requirements: list[bool] = []
     opened_account_ids: list[str] = []
@@ -12135,6 +12142,13 @@ def test_backend_responses_websocket_trusted_capability_routes_before_first_acco
         del self, _kwargs
         assert current_api_key == api_key
         return None
+
+    async def configured_source(source_model, current_api_key, *, raw_model=None):
+        del current_api_key, raw_model
+        return (
+            capability_carrier in {"enforced_legacy_model", "enforced_legacy_disabled"}
+            and source_model == "gpt-daybreak-blue-latest"
+        )
 
     async def fake_select_websocket_connect_account(
         self,
@@ -12167,6 +12181,7 @@ def test_backend_responses_websocket_trusted_capability_routes_before_first_acco
         "_refresh_websocket_api_key_policy",
         keep_authenticated_api_key_policy,
     )
+    monkeypatch.setattr(websocket_mixin_module, "responses_model_is_source_owned", configured_source)
     monkeypatch.setattr(
         proxy_module.ProxyService,
         "_reserve_websocket_api_key_usage",
@@ -12213,18 +12228,43 @@ def test_backend_responses_websocket_trusted_capability_routes_before_first_acco
         ) as websocket:
             websocket.send_text(json.dumps(response_create))
             created = json.loads(websocket.receive_text())
+            if capability_carrier == "enforced_legacy_disabled":
+                assert created["type"] == "error"
+                assert created["status"] == 503
+                assert created["error"]["code"] == "model_source_requires_http_transport"
+                assert selection_requirements == []
+                assert opened_account_ids == []
+                assert forwarded_capability_headers == []
+                return
             completed = json.loads(websocket.receive_text())
+            if capability_carrier == "enforced_legacy_model":
+                reuse_request = _websocket_response_create("reuse source-owned required socket")
+                websocket.send_text(json.dumps(reuse_request))
+                reused_created = json.loads(websocket.receive_text())
+                reused_completed = json.loads(websocket.receive_text())
 
     assert created["response"]["id"] == "resp_ws_capability_upfront"
     assert completed["type"] == "response.completed"
-    required = capability_carrier not in {"native_standard", "native_disabled", "ordinary"}
-    assert selection_requirements == [required]
-    assert opened_account_ids == ["acct_ws_capability_cyber" if required else "acct_ws_capability_ordinary"]
-    assert forwarded_capability_headers == [False]
+    required = capability_carrier not in {"native_standard", "native_disabled", "enforced_legacy_disabled", "ordinary"}
+    expected_selection_requirements = [required] + ([True] if capability_carrier == "enforced_legacy_model" else [])
+    expected_account_kind = "cyber" if required else "ordinary"
+    expected_opened_account_ids = [f"acct_ws_capability_{expected_account_kind}"]
+    if capability_carrier == "enforced_legacy_model":
+        expected_opened_account_ids.append("acct_ws_capability_cyber")
+    assert selection_requirements == expected_selection_requirements
+    assert opened_account_ids == expected_opened_account_ids
+    expected_forwarded_capability_headers = [False] + ([False] if capability_carrier == "enforced_legacy_model" else [])
+    assert forwarded_capability_headers == expected_forwarded_capability_headers
     forwarded_payload = json.loads(cyber_upstream.sent_text[0])
     assert REQUIRED_CAPABILITY_HEADER not in {key.lower() for key in forwarded_payload.get("client_metadata", {})}
     if capability_carrier in {"native_program", "native_disabled"}:
         assert forwarded_payload["access_programs"] == {"cyber": "daybreak_blue"}
+    if capability_carrier in {"enforced_legacy_model", "enforced_legacy_disabled"}:
+        assert forwarded_payload["model"] == "gpt-daybreak-blue-latest"
+    if capability_carrier == "enforced_legacy_model":
+        assert reused_created["response"]["id"] == "resp_ws_capability_reuse"
+        assert reused_completed["type"] == "response.completed"
+        assert len(cyber_upstream.sent_text) == 2
 
 
 @pytest.mark.parametrize(
@@ -12860,6 +12900,7 @@ def test_backend_responses_websocket_durable_capability_model_rejection_keeps_ty
         "raw_program_blue_keys",
         "raw_program_model_keys",
         "top_level",
+        "enforced_standard_conflict",
     ],
 )
 def test_direct_responses_websocket_ambiguous_or_misplaced_capability_carriers_fail_before_selection(
@@ -12869,6 +12910,8 @@ def test_direct_responses_websocket_ambiguous_or_misplaced_capability_carriers_f
     websocket_path,
 ):
     api_key = _capability_test_api_key("key_ws_capability_duplicate")
+    if invalid_carrier_kind == "enforced_standard_conflict":
+        api_key = dataclasses.replace(api_key, enforced_model="gpt-daybreak-blue-latest")
     selection_attempted = False
     upstream_opened = False
 
@@ -12932,7 +12975,11 @@ def test_direct_responses_websocket_ambiguous_or_misplaced_capability_carriers_f
     response_create = _websocket_response_create("security task")
     websocket_headers: dict[str, str] | Headers
     request_text = json.dumps(response_create, separators=(",", ":"))
-    if invalid_carrier_kind == "header_and_metadata":
+    if invalid_carrier_kind == "enforced_standard_conflict":
+        response_create["access_programs"] = {"cyber": "standard"}
+        request_text = json.dumps(response_create, separators=(",", ":"))
+        websocket_headers = {"Authorization": "Bearer capability-duplicate"}
+    elif invalid_carrier_kind == "header_and_metadata":
         response_create["client_metadata"] = {REQUIRED_CAPABILITY_HEADER: "trusted_cyber"}
         request_text = json.dumps(response_create, separators=(",", ":"))
         websocket_headers = {
@@ -12987,7 +13034,7 @@ def test_direct_responses_websocket_ambiguous_or_misplaced_capability_carriers_f
     assert error["status"] == 400
     expected_code = (
         "unsupported_access_program"
-        if invalid_carrier_kind.startswith("raw_program")
+        if invalid_carrier_kind.startswith("raw_program") or invalid_carrier_kind == "enforced_standard_conflict"
         else "unsupported_required_capability"
     )
     assert error["error"]["code"] == expected_code
@@ -13150,6 +13197,7 @@ def test_backend_responses_websocket_trusted_capability_inheritance_retires_idle
     selection_requirements: list[bool] = []
     opened_account_ids: list[str] = []
     opened_headers: list[dict[str, str]] = []
+    source_checks: list[str | None] = []
 
     class _FakeSettingsCache:
         async def get(self):
@@ -13172,6 +13220,11 @@ def test_backend_responses_websocket_trusted_capability_inheritance_retires_idle
         del self, _kwargs
         assert current_api_key == api_key
         return None
+
+    async def configured_source(source_model, current_api_key, *, raw_model=None):
+        del current_api_key, raw_model
+        source_checks.append(source_model)
+        return source_model == "external-inherited-capability-source"
 
     async def resolve_marker_owner(self, payload, _headers):
         del self
@@ -13222,6 +13275,7 @@ def test_backend_responses_websocket_trusted_capability_inheritance_retires_idle
         "_resolve_file_account_for_responses",
         resolve_marker_owner,
     )
+    monkeypatch.setattr(websocket_mixin_module, "responses_model_is_source_owned", configured_source)
     monkeypatch.setattr(
         proxy_module.ProxyService,
         "_select_websocket_connect_account",
@@ -13246,6 +13300,7 @@ def test_backend_responses_websocket_trusted_capability_inheritance_retires_idle
             ordinary_completed = json.loads(ordinary_websocket.receive_text())
 
             marker_request = _websocket_response_create("establish requirement")
+            marker_request["model"] = "external-inherited-capability-source"
             marker_request["client_metadata"] = {
                 "x-codex-window-id": "task-ws-capability-inheritance:2",
                 REQUIRED_CAPABILITY_HEADER: "trusted_cyber",
@@ -13268,7 +13323,9 @@ def test_backend_responses_websocket_trusted_capability_inheritance_retires_idle
                     "x-codex-window-id": "task-ws-capability-inheritance:3",
                 },
             ) as inherited_websocket:
-                inherited_websocket.send_text(json.dumps(_websocket_response_create("inherited requirement")))
+                inherited_request = _websocket_response_create("inherited requirement")
+                inherited_request["model"] = "external-inherited-capability-source"
+                inherited_websocket.send_text(json.dumps(inherited_request))
                 inherited_created = json.loads(inherited_websocket.receive_text())
                 inherited_completed = json.loads(inherited_websocket.receive_text())
 
@@ -13284,6 +13341,7 @@ def test_backend_responses_websocket_trusted_capability_inheritance_retires_idle
         "acct_ws_capability_cyber_1",
         "acct_ws_capability_cyber_2",
     ]
+    assert source_checks == ["gpt-5.4"]
     assert len(inherited_cyber_upstream.sent_text) == 1
 
 

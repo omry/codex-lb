@@ -8586,10 +8586,12 @@ async def _required_capability_http_transport_denial(
     """
 
     native_payload = payload.model_dump(mode="json") if isinstance(payload, BaseModel) else payload
+    # Only public Responses/compact create boundaries apply model policy here.
+    effective_model = _effective_optional_model_for_api_key(api_key, None) if context is not None else None
     try:
         if api_key is not None and api_key.automatic_daybreak_routing and native_payload is not None:
             reject_duplicate_native_selectors(await request.body())
-        program = request_cyber_access_program(native_payload, api_key=api_key)
+        program = request_cyber_access_program(native_payload, api_key=api_key, effective_model=effective_model)
     except ProxyResponseError as exc:
         return _logged_error_json_response(request, exc.status_code, exc.payload)
     custom_intent = _required_capability_values(request.headers) or _required_capability_metadata_values(payload)
@@ -8597,7 +8599,9 @@ async def _required_capability_http_transport_denial(
         if api_key is not None and api_key.automatic_daybreak_routing and native_payload is not None:
             try:
                 previous_response_id = native_payload.get("previous_response_id")
-                intent = parse_routing_intent({}, api_key=api_key, request_payload=native_payload)
+                intent = parse_routing_intent(
+                    {}, api_key=api_key, request_payload=native_payload, effective_model=effective_model
+                )
                 request.state.automatic_daybreak_route = await context.service._capability_router.route(
                     intent,
                     api_key_id=api_key.id,

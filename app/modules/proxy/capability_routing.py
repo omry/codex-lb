@@ -152,11 +152,16 @@ def reject_duplicate_native_selectors(body: bytes) -> None:
         raise invalid_access_program_error()
 
 
-def request_cyber_access_program(payload: Mapping[str, JsonValue] | None, *, api_key: ApiKeyData | None) -> str | None:
+def request_cyber_access_program(
+    payload: Mapping[str, JsonValue] | None,
+    *,
+    api_key: ApiKeyData | None,
+    effective_model: str | None = None,
+) -> str | None:
     """Recognize legacy Blue models and validate the native cyber selector."""
     if payload is None or api_key is None or not api_key.automatic_daybreak_routing:
         return None
-    legacy_blue = payload.get("model") == "gpt-daybreak-blue-latest"
+    legacy_blue = "gpt-daybreak-blue-latest" in (payload.get("model"), effective_model)
     if "access_programs" not in payload:
         return "daybreak_blue" if legacy_blue else None
     programs = payload["access_programs"]
@@ -180,6 +185,7 @@ def parse_routing_intent(
     header_values: Collection[str] | None = None,
     client_metadata_values: Collection[JsonValue] | None = None,
     request_payload: Mapping[str, JsonValue] | None = None,
+    effective_model: str | None = None,
 ) -> RoutingIntent:
     values: tuple[JsonValue, ...] = (
         *(tuple(header_values) if header_values is not None else _header_values(headers, REQUIRED_CAPABILITY_HEADER)),
@@ -189,7 +195,7 @@ def parse_routing_intent(
             else _metadata_values(client_metadata, REQUIRED_CAPABILITY_HEADER)
         ),
     )
-    program = request_cyber_access_program(request_payload, api_key=api_key)
+    program = request_cyber_access_program(request_payload, api_key=api_key, effective_model=effective_model)
     if program == "standard" and values:
         raise invalid_access_program_error()
     if not values and program == "daybreak_blue":

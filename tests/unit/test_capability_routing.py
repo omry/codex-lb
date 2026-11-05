@@ -25,6 +25,7 @@ from app.modules.proxy.capability_routing import (
     RoutingIntent,
     capability_lineage_aliases,
     parse_routing_intent,
+    reject_capability_signal_outside_response_create,
     strip_capability_metadata,
 )
 from app.modules.proxy.repo_bundle import ProxyRepoFactory, ProxyRepositories
@@ -281,3 +282,10 @@ def test_disabled_automatic_routing_preserves_existing_custom_carrier() -> None:
         api_key=disabled,
         request_payload={"access_programs": {"cyber": "standard"}},
     ).requires_trusted_cyber
+
+
+def test_enforced_model_does_not_create_control_frame_intent() -> None:
+    key = replace(_api_key(), enforced_model="gpt-daybreak-blue-latest")
+    reject_capability_signal_outside_response_create(
+        api_key=key, client_metadata=None, request_payload={"type": "session.update"}
+    )

@@ -11,7 +11,7 @@ from app.core.auth import generate_unique_account_id
 from app.core.clients.proxy import ProxyResponseError
 from app.core.errors import openai_error
 from app.core.openai.models import CompactResponsePayload
-from app.db.models import Account, ApiKeyUsageReservation
+from app.db.models import Account, ApiKey, ApiKeyUsageReservation
 from app.db.session import SessionLocal
 from tests.integration.compact_test_helpers import _make_auth_json
 
@@ -273,3 +273,32 @@ async def test_http_daybreak_lineage_failure_releases_reservation_without_ordina
         reservations = (await session.scalars(select(ApiKeyUsageReservation))).all()
         assert reservations
         assert all(reservation.status != "reserved" for reservation in reservations)
+
+
+@pytest.mark.parametrize("path", [ROUTES[0], ROUTES[3]])
+@pytest.mark.parametrize("case", ["eligible", "empty_scope", "standard_conflict", "disabled"])
+async def test_http_enforced_daybreak_model_obeys_eligibility(async_client, monkeypatch, path, case):
+    headers = await _setup(
+        async_client, scoped_to_ordinary=case in {"empty_scope", "disabled"}, enabled=case != "disabled"
+    )
+    async with SessionLocal() as session:
+        key = (await session.scalars(select(ApiKey))).one()
+        key_id = key.id
+    update = await async_client.patch("/api/api-keys/" + key_id, json={"enforcedModel": "gpt-daybreak-blue-latest"})
+    assert update.status_code == 200, update.text
+    calls = _install_upstream(monkeypatch, forbid_sources=case != "disabled")
+    payload = {"model": "gpt-5.1", "instructions": "", "input": "test", "stream": True}
+    if case == "standard_conflict":
+        payload["access_programs"] = {"cyber": "standard"}
+    response = await async_client.post(path, json=payload, headers=headers)
+    if case == "empty_scope":
+        assert "no_security_work_authorized_accounts" in response.text
+        assert calls == []
+    elif case == "standard_conflict":
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "unsupported_access_program"
+        assert calls == []
+    else:
+        assert response.status_code == 200, response.text
+        assert [account for account, _ in calls] == ["ordinary" if case == "disabled" else "blue-in"]
+        assert calls[0][1]["model"] == "gpt-daybreak-blue-latest"

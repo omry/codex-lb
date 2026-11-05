@@ -3173,6 +3173,7 @@ class _WebSocketMixin:
                 validate_native_programs=bool(refreshed_api_key and refreshed_api_key.automatic_daybreak_routing),
             ),
             request_payload=payload,
+            effective_model=effective_model_for_api_key(refreshed_api_key, None),
         )
         validate_top_level_compaction_trigger_input_shape(payload)
         responses_payload = normalize_responses_request_payload(
@@ -3351,6 +3352,7 @@ class _WebSocketMixin:
                 client_metadata=client_metadata,
             ),
         )
+        source_route_excluded = source_route_excluded or capability_route.require_security_work_authorized
         reservation = await proxy._reserve_websocket_api_key_usage(
             refreshed_api_key,
             request_model=responses_payload.model,
