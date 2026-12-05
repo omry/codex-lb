@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from types import SimpleNamespace
 from typing import Any, cast
 
 import anyio
 import pytest
+from starlette.requests import Request
 
 import app.modules.proxy.api as proxy_api_module
 from app.core.openai.models import CompactResponsePayload
@@ -19,6 +21,26 @@ pytestmark = pytest.mark.unit
 async def _iter_blocks(*blocks: str) -> AsyncIterator[str]:
     for block in blocks:
         yield block
+
+
+@pytest.mark.parametrize("routing_enabled", [None, False], ids=["no-key", "opted-out"])
+async def test_http_capability_check_does_not_serialize_payload_without_native_routing(
+    monkeypatch: pytest.MonkeyPatch, routing_enabled: bool | None
+) -> None:
+    payload = proxy_api_module.ResponsesRequest.model_validate(
+        {"model": "gpt-6-sol", "input": "ordinary work", "instructions": "Be concise."}
+    )
+
+    def reject_serialization(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Native routing must not serialize payloads for absent or opted-out keys")
+
+    monkeypatch.setattr(type(payload), "model_dump", reject_serialization)
+    api_key = None if routing_enabled is None else SimpleNamespace(automatic_daybreak_routing=routing_enabled)
+    result = await proxy_api_module._required_capability_http_transport_denial(
+        Request({"type": "http", "headers": []}), cast(Any, api_key), payload=payload
+    )
+
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -607,6 +629,7 @@ async def test_collect_responses_preserves_captured_turn_state_when_stream_raise
         method="POST",
         url=SimpleNamespace(path="/backend-api/codex/responses"),
         client=None,
+        state=SimpleNamespace(),
     )
     monkeypatch.setattr(proxy_api_module, "_opportunistic_admission_denial", AsyncMock(return_value=None))
     monkeypatch.setattr(proxy_api_module, "_enforce_request_limits", AsyncMock(return_value=None))
@@ -2335,3 +2358,123 @@ def test_looks_like_sse_comment_block_fast_path_matches_scan() -> None:
 
     for event_block in blocks:
         assert proxy_api_module._looks_like_sse_comment_block(event_block) is scan(event_block), repr(event_block)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_pull", [False, True], ids=["probe-completed", "probe-pending"])
+@pytest.mark.parametrize("failed_send", ["http.response.start", "http.response.body"], ids=["headers", "heartbeat"])
+async def test_responses_disconnect_releases_probed_source(
+    monkeypatch: pytest.MonkeyPatch, pending_pull: bool, failed_send: str
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from starlette.requests import ClientDisconnect
+    from starlette.types import Message
+
+    from app.core.openai.requests import ResponsesRequest
+    from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
+
+    pull_started = asyncio.Event()
+    probe_task: asyncio.Task[str] | None = None
+    lifecycle: list[str] = []
+
+    async def stream_source() -> AsyncGenerator[str, None]:
+        try:
+            pull_started.set()
+            if pending_pull:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0)
+                    lifecycle.append("pull settled")
+            yield 'data: {"type":"response.created"}\n\n'
+        finally:
+            await asyncio.sleep(0)
+            lifecycle.append("lease released")
+
+    async def wait_for_probe(task: asyncio.Task[str], **_kwargs: Any) -> bool:
+        nonlocal probe_task
+        probe_task = task
+        if pending_pull:
+            await pull_started.wait()
+            return False
+        await task
+        return True
+
+    source = stream_source()
+    service = SimpleNamespace(stream_responses=lambda *_args, **_kwargs: source)
+    request = SimpleNamespace(headers={}, client=None, state=SimpleNamespace())
+    monkeypatch.setattr(proxy_api_module, "_wait_for_first_stream_probe", wait_for_probe)
+    monkeypatch.setattr(proxy_api_module, "_opportunistic_admission_denial", AsyncMock(return_value=None))
+
+    async def send(message: Message) -> None:
+        if message["type"] == failed_send:
+            if failed_send == "http.response.body":
+                assert message["body"] == proxy_api_module.CODEX_KEEPALIVE_FRAME.encode()
+            assert lifecycle == []
+            raise OSError("client disconnected")
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    response = None
+    try:
+        response = await proxy_api_module._stream_responses(
+            cast(Any, request),
+            ResponsesRequest.model_validate({"model": "gpt-5.5", "instructions": "test", "input": []}),
+            cast(Any, SimpleNamespace(service=service)),
+            None,
+            skip_limit_enforcement=True,
+            include_rate_limit_headers=False,
+            native_codex_heartbeat=True,
+        )
+        assert isinstance(response, DeliveryTracedStreamingResponse)
+        with pytest.raises(ClientDisconnect):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+
+        expected = ["pull settled", "lease released"] if pending_pull else ["lease released"]
+        assert lifecycle == expected
+    finally:
+        if isinstance(response, DeliveryTracedStreamingResponse):
+            await cast(Any, response.body_iterator).aclose()
+        if probe_task is not None and not probe_task.done():
+            probe_task.cancel()
+            await asyncio.gather(probe_task, return_exceptions=True)
+        await source.aclose()
+
+
+class _TrackedCloseStream:
+    """SSE block source that records whether its ``aclose`` ran."""
+
+    def __init__(self, *blocks: str) -> None:
+        self._blocks = list(blocks)
+        self.closed = False
+
+    def __aiter__(self) -> "_TrackedCloseStream":
+        return self
+
+    async def __anext__(self) -> str:
+        if not self._blocks:
+            raise StopAsyncIteration
+        return self._blocks.pop(0)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_normalize_public_responses_stream_closes_inner_stream_on_client_disconnect() -> None:
+    source = _TrackedCloseStream('data: {"type":"response.output_text.delta","delta":"hi"}\n\n')
+    stream = proxy_api_module._normalize_public_responses_stream(source)
+    await stream.__anext__()
+    await stream.aclose()
+    assert source.closed is True
+
+
+@pytest.mark.asyncio
+async def test_normalize_public_responses_stream_closes_inner_stream_on_early_return() -> None:
+    source = _TrackedCloseStream('data: {"type":"error","message":"boom"}\n\n')
+    blocks = [block async for block in proxy_api_module._normalize_public_responses_stream(source)]
+    assert blocks
+    assert source.closed is True

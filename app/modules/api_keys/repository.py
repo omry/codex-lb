@@ -358,6 +358,7 @@ class ApiKeysRepository:
         name: str | _Unset = _UNSET,
         allowed_models: str | None | _Unset = _UNSET,
         apply_to_codex_model: bool | _Unset = _UNSET,
+        automatic_daybreak_routing: bool | _Unset = _UNSET,
         enforced_model: str | None | _Unset = _UNSET,
         enforced_reasoning_effort: str | None | _Unset = _UNSET,
         allowed_reasoning_efforts: str | None | _Unset = _UNSET,
@@ -393,6 +394,9 @@ class ApiKeysRepository:
         if apply_to_codex_model is not _UNSET:
             assert isinstance(apply_to_codex_model, bool)
             row.apply_to_codex_model = apply_to_codex_model
+        if automatic_daybreak_routing is not _UNSET:
+            assert isinstance(automatic_daybreak_routing, bool)
+            row.automatic_daybreak_routing = automatic_daybreak_routing
         if enforced_model is not _UNSET:
             assert enforced_model is None or isinstance(enforced_model, str)
             row.enforced_model = enforced_model
@@ -618,6 +622,9 @@ class ApiKeysRepository:
 
     async def reset_expired_limits(self, *, now: datetime) -> int:
         reset_count = 0
+        # Advance past guarded misses too: legacy SQLite timestamp text can
+        # parse to the same datetime without matching its bound representation.
+        last_id = 0
         while True:
             result = await self._session.execute(
                 select(
@@ -626,12 +633,14 @@ class ApiKeysRepository:
                     ApiKeyLimit.limit_window,
                 )
                 .where(ApiKeyLimit.reset_at < now)
-                .order_by(ApiKeyLimit.reset_at.asc(), ApiKeyLimit.id.asc())
+                .where(ApiKeyLimit.id > last_id)
+                .order_by(ApiKeyLimit.id.asc())
                 .limit(_EXPIRED_LIMIT_RESET_BATCH_SIZE)
             )
             expired_limits = result.all()
             if not expired_limits:
                 return reset_count
+            last_id = expired_limits[-1].id
 
             for limit in expired_limits:
                 update_result = await self._session.execute(

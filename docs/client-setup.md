@@ -4,6 +4,12 @@ Point any OpenAI-compatible client at codex-lb. If [API key auth](api-keys.md) i
 
 Model availability is discovered from the upstream Codex model catalog and can vary by account plan, workspace, rollout, and upstream deprecation state. Prefer the live `GET /v1/models` or `GET /backend-api/codex/models` response over a copied static table when configuring clients or API-key model allowlists.
 
+Images use a separate compatibility route: `gpt-image-*` models may be absent
+from that catalog even when `POST /v1/images/generations` and
+`POST /v1/images/edits` are available. Do not use catalog absence alone to
+diagnose missing image support. See the
+[Images API example and troubleshooting notes](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/images-api-compat/context.md#model-discovery-and-direct-api-example).
+
 The examples below use the current frontier lineup: **`gpt-5.6-sol`** (strongest), **`gpt-5.6-terra`** (balanced), and **`gpt-5.6-luna`** (fast) — all with a 272k default input budget and an 872k upstream maximum ([opt-in, Codex CLI only](#opting-into-the-872k-context-window)). `gpt-5.5` and `gpt-5.4` are still served for older pinned clients; retired slugs such as `gpt-5.3-codex`, `gpt-5.3-codex-spark`, and `gpt-5.1-codex-mini` were dropped from the upstream bundled catalog and should no longer be used in new configs.
 
 | Client | Endpoint | Config |
@@ -69,6 +75,18 @@ model_context_window = 872000
 These keys are Codex-CLI-only. The OpenCode / OpenClaw / SDK examples below
 stay at 272000 because `/v1/models` reports the default input budget, not the
 ceiling.
+
+### Automatic Daybreak routing
+
+Enable **Automatic Daybreak routing** when creating or editing an API key. Mark eligible accounts with the existing **Trusted Cyber** toggle and keep the key's account scope as intended. The same key can serve ordinary and Daybreak requests.
+
+Responses WebSocket, HTTP Responses (streaming or collected), and compact routes recognize `gpt-daybreak-blue-latest` and native `access_programs.cyber = "daybreak_blue"`, preserve native fields upstream, and select only eligible accounts. New ordinary conversations without a Daybreak selector keep ordinary routing, including burn_first. A DBB conversation and its direct response continuations remain restricted even after switching to a generic model or explicit `standard`. Separate parent and sibling conversations do not inherit its restriction. Explicit `standard` selects ordinary intent; a conflict with a legacy/custom required marker is rejected. If no eligible account remains, the request fails without ordinary fallback. Required HTTP requests use the existing direct subscription path, bypassing external model sources and HTTP bridge socket reuse. Ownership constraints and eligible-pool restrictions remain in force on retries. Daybreak Red is not inferred from the Blue account flag.
+
+Switching to DBB mid-conversation requires a capable subscription before dispatch. Existing account-owned response IDs, files and opaque history cannot be transferred to an incompatible account; those requests fail closed. Existing marked conversations remain restricted.
+
+The toggle defaults off, preserving existing key behavior and the custom profile below. Codex dropping the native flag on custom providers is a separate client issue ([#2580](https://github.com/Soju06/codex-lb/issues/2580)). This feature selects eligible accounts; upstream still checks the requested model and access program.
+
+See the owning [API-key](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/api-keys), [account-routing](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/account-routing) and [Responses](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat) specifications.
 
 ### Daybreak Blue profile (Trusted Access)
 
