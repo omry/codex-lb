@@ -46,8 +46,9 @@ from app.core.metrics.prometheus import (
     bridge_soft_local_rebind_total,
 )
 from app.core.utils.locks import fast_lock
-from app.core.utils.request_id import ensure_request_scope_id
+from app.core.utils.request_id import ensure_request_scope_id, get_request_id
 from app.db.models import (
+    Account,
     DashboardSettings,
     StickySessionKind,
 )
@@ -220,6 +221,7 @@ from app.modules.proxy.continuity import (
     without_http_bridge_session_affinity_headers,
 )
 from app.modules.proxy.durable_bridge_coordinator import DurableBridgeLookup
+from app.modules.proxy.error_diagnostics import UpstreamErrorDiagnostics
 from app.modules.proxy.load_balancer import CONTINUITY_OWNER_UNAVAILABLE, AccountLease
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED, selection_failure_response
 
@@ -1620,42 +1622,6 @@ class _HTTPBridgeMixin(
             return False
         return True
 
-    def _prune_http_bridge_sessions_locked(self) -> list["_HTTPBridgeSession"]:
-        now = clock_for(self).monotonic()
-        stale_keys: list[_HTTPBridgeSessionKey] = []
-        for key, session in self._http_bridge_sessions.items():
-            if _http_bridge_session_has_admission_waiter(session):
-                continue
-            if session.handoff_in_progress:
-                continue
-            if session.closed:
-                stale_keys.append(key)
-                continue
-            if getattr(session, "unanchored_reservation_id", None) is not None:
-                continue
-            pending_count = self._http_bridge_pending_count_nowait(session, context="idle_prune")
-            if pending_count is None:
-                continue
-            if pending_count:
-                continue
-            if now - session.last_used_at < session.idle_ttl_seconds:
-                continue
-            stale_keys.append(key)
-        sessions_to_close: list[_HTTPBridgeSession] = []
-        for key in stale_keys:
-            session = self._detach_http_bridge_session_locked(key)
-            if session is not None:
-                _log_http_bridge_event(
-                    "evict_idle",
-                    key,
-                    account_id=session.account.id,
-                    model=session.request_model,
-                    cache_key_family=key.affinity_kind,
-                    model_class=_extract_model_class(session.request_model) if session.request_model else None,
-                )
-                sessions_to_close.append(session)
-        return sessions_to_close
-
     _close_http_bridge_session = _helpers_close_http_bridge_session
 
     async def _create_http_bridge_session(
@@ -1700,6 +1666,18 @@ class _HTTPBridgeMixin(
                 now=clock_for(self).monotonic(),
             )
         )
+
+        def annotate_connect_error(exc: ProxyResponseError, account: Account) -> None:
+            diagnostics = UpstreamErrorDiagnostics.for_account(
+                account,
+                get_request_id(),
+                api_key=api_key,
+                model=request_model,
+                transport="http_bridge",
+                provider=exc.response_metadata,
+            )
+            exc.downstream_payload = diagnostics.envelope(exc.payload)
+
         settings = await _service_get_settings_cache().get()
         excluded_account_ids = set(exclude_account_ids or ())
         if require_preferred_account:
@@ -1796,6 +1774,7 @@ class _HTTPBridgeMixin(
                 )
                 break
             except ProxyResponseError as exc:
+                annotate_connect_error(exc, account)
                 if await proxy_connect_failover.handle(
                     self,
                     account,
@@ -1832,6 +1811,7 @@ class _HTTPBridgeMixin(
                     )
                     break
                 except ProxyResponseError as retry_exc:
+                    annotate_connect_error(retry_exc, account)
                     if await proxy_connect_failover.handle(
                         self,
                         account,
@@ -2121,7 +2101,17 @@ class _HTTPBridgeMixin(
                     timeout_seconds=self._remaining_budget_seconds(deadline),
                     request_state=request_state,
                 )
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, ProxyResponseError):
+                    diagnostics = UpstreamErrorDiagnostics.for_account(
+                        selected_account,
+                        request_state.request_log_id or request_state.request_id,
+                        api_key=request_state.api_key or session.api_key,
+                        model=request_state.model,
+                        transport="http_bridge",
+                        provider=exc.response_metadata,
+                    )
+                    exc.downstream_payload = diagnostics.envelope(exc.payload)
                 session.closed = True
                 raise
 

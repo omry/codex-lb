@@ -37,6 +37,7 @@ from app.modules.proxy._service import observability as proxy_observability_modu
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.usage import updater as usage_updater_module
 from app.modules.usage.repository import UsageRepository
+from tests.error_diagnostics import assert_error_diagnostics
 
 pytestmark = pytest.mark.integration
 
@@ -1129,7 +1130,7 @@ async def test_native_codex_stream_code_less_429_exhaustion_surfaces_http_429_wi
         assert resp.status_code == 429
         assert resp.headers["Retry-After"] == "5"
 
-    assert body == {"error": {"message": "Rate limit exceeded"}}
+    assert assert_error_diagnostics(body) == {"error": {"message": "Rate limit exceeded"}}
     # Never crossed accounts; three backoffs then the original rejection.
     assert len(seen_account_ids) == 4
     assert len(set(seen_account_ids)) == 1
@@ -1334,7 +1335,7 @@ async def test_stream_safety_policy_rejection_keeps_account_health_and_original_
         events = _extract_events(lines)
         failed = [event for event in events if event.get("type") == "response.failed"]
         assert len(failed) == 1
-        assert failed[0]["response"]["error"] == {
+        assert assert_error_diagnostics(failed[0]["response"]["error"]) == {
             "code": "misalignment_policy_violation",
             "message": _SAFETY_POLICY_REJECTION_MESSAGE,
         }
@@ -1343,7 +1344,7 @@ async def test_stream_safety_policy_rejection_keeps_account_health_and_original_
     elif status_code == 400:
         assert response_body is not None
         assert response_body["error"]["code"] == "misalignment_policy_violation"
-        assert response_body["error"]["message"] == _SAFETY_POLICY_REJECTION_MESSAGE
+        assert assert_error_diagnostics(response_body["error"]["message"]) == _SAFETY_POLICY_REJECTION_MESSAGE
 
     from app.dependencies import get_proxy_service_for_app
 

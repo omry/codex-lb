@@ -66,6 +66,7 @@ from app.modules.proxy.load_balancer import (
 )
 from app.modules.proxy.sticky_repository import StickySessionsRepository
 from app.modules.usage.repository import AdditionalUsageRepository
+from tests.error_diagnostics import assert_error_diagnostics
 
 pytestmark = pytest.mark.integration
 _TEST_SYNC_TIMEOUT_SECONDS = 5.0
@@ -2701,7 +2702,10 @@ async def test_v1_responses_http_bridge_stale_previous_response_alias_same_model
     stale_key = proxy_module._HTTPBridgeSessionKey("prompt_cache", "bridge-stale-prev-owner", None)
     stale_session = _make_dummy_bridge_session(stale_key)
     stale_session.request_model = "gpt-5.1"
-    stale_session.account = cast(Account, SimpleNamespace(id="acc-stale-prev-owner", status=AccountStatus.PAUSED))
+    stale_session.account = cast(
+        Account,
+        SimpleNamespace(email=None, chatgpt_account_id=None, id="acc-stale-prev-owner", status=AccountStatus.PAUSED),
+    )
     stale_session.previous_response_ids.add(previous_response_id)
     service._http_bridge_sessions[stale_key] = stale_session
     service._http_bridge_previous_response_index[(previous_response_id, None)] = stale_key
@@ -3525,7 +3529,9 @@ async def test_v1_responses_http_bridge_closes_disallowed_session_before_owner_m
     stale_session = _make_dummy_bridge_session(key)
     alias_key = proxy_module._http_bridge_turn_state_alias_key("http_turn_owner_retry", key.api_key_id)
 
-    cast(Any, stale_session).account = SimpleNamespace(id="acc-stale", status=AccountStatus.ACTIVE, plan_type="plus")
+    cast(Any, stale_session).account = SimpleNamespace(
+        email=None, chatgpt_account_id=None, id="acc-stale", status=AccountStatus.ACTIVE, plan_type="plus"
+    )
     cast(Any, stale_session).api_key = stale_api_key
     cast(Any, stale_session).upstream = upstream
     stale_session.downstream_turn_state_aliases.add("http_turn_owner_retry")
@@ -11336,7 +11342,12 @@ async def test_http_bridge_stale_gate_retires_after_leading_rate_limit_telemetry
         headers={},
         affinity=proxy_module._AffinityPolicy(key="stale-after-rate-limits"),
         request_model="gpt-5.6-sol",
-        account=cast(Account, SimpleNamespace(id="acct-stale-rate-limits", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Account,
+            SimpleNamespace(
+                email=None, chatgpt_account_id=None, id="acct-stale-rate-limits", status=AccountStatus.ACTIVE
+            ),
+        ),
         upstream=cast(proxy_module.UpstreamWebSocket, upstream),
         upstream_control=proxy_module._WebSocketUpstreamControl(),
         pending_requests=deque([request_state]),
@@ -11443,7 +11454,12 @@ async def test_http_bridge_stale_gate_direct_retirement_quarantines_wedged_reatt
         headers={},
         affinity=proxy_module._AffinityPolicy(key="quarantine-direct-retire-all-stale"),
         request_model="gpt-5.6-sol",
-        account=cast(Account, SimpleNamespace(id="acct-quarantine-direct-retire", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Account,
+            SimpleNamespace(
+                email=None, chatgpt_account_id=None, id="acct-quarantine-direct-retire", status=AccountStatus.ACTIVE
+            ),
+        ),
         upstream=cast(proxy_module.UpstreamWebSocket, upstream),
         upstream_control=proxy_module._WebSocketUpstreamControl(),
         pending_requests=deque([wedged_reattach]),
@@ -12042,7 +12058,9 @@ async def test_v1_responses_http_bridge_inflight_waiter_rejects_service_tier_pro
         session = _make_dummy_bridge_session(key)
         session.account = cast(
             Account,
-            SimpleNamespace(id=account_id, status=AccountStatus.ACTIVE, plan_type="pro"),
+            SimpleNamespace(
+                email=None, chatgpt_account_id=None, id=account_id, status=AccountStatus.ACTIVE, plan_type="pro"
+            ),
         )
         session.request_model = request_model
         session.request_service_tier = request_service_tier
@@ -12725,12 +12743,16 @@ async def test_v1_responses_http_bridge_forks_follower_when_account_assignment_c
             create_started.set()
             await _wait_for_event(release_create)
             session = _make_dummy_bridge_session(key)
-            cast(Any, session).account = SimpleNamespace(id=stale_account_id, status=AccountStatus.ACTIVE)
+            cast(Any, session).account = SimpleNamespace(
+                email=None, chatgpt_account_id=None, id=stale_account_id, status=AccountStatus.ACTIVE
+            )
             session.queued_request_count = 1
             session.upstream_control.retire_after_drain = True
             return session
         session = _make_dummy_bridge_session(key)
-        cast(Any, session).account = SimpleNamespace(id=fresh_account_id, status=AccountStatus.ACTIVE)
+        cast(Any, session).account = SimpleNamespace(
+            email=None, chatgpt_account_id=None, id=fresh_account_id, status=AccountStatus.ACTIVE
+        )
         return session
 
     monkeypatch.setattr(proxy_module.ProxyService, "_create_http_bridge_session", fake_create_http_bridge_session)
@@ -13630,7 +13652,17 @@ async def test_v1_responses_http_bridge_surfaces_upstream_error_event_as_http_40
     )
 
     assert response.status_code == 400
-    assert response.json() == {
+    body = response.json()
+    original_message, upstream_encoded = body["error"]["message"].split(
+        "\n\n--- Upstream provider diagnostics ---\n", 1
+    )
+    upstream_encoded = upstream_encoded.split("\n--- End upstream provider diagnostics ---", 1)[0]
+    _, encoded = body["error"]["message"].split("\n\n--- CodexLB diagnostics (added by proxy) ---\n", 1)
+    diagnostics = json.loads(encoded.removesuffix("\n--- End CodexLB diagnostics ---"))
+    assert diagnostics["account_id"] == account_id
+    assert json.loads(upstream_encoded)["account_id"] == "acc_http_bridge_error_norm"
+    body["error"]["message"] = original_message
+    assert body == {
         "error": {
             "message": "The 'gpt-5.3-codex-spark' model is not supported when using Codex with a ChatGPT account.",
             "type": "invalid_request_error",
@@ -13783,13 +13815,17 @@ async def test_v1_responses_http_bridge_surfaces_selected_replacement_failure(as
     )
 
     assert response.status_code == 503
-    assert response.json() == {
+    assert assert_error_diagnostics(response.json()) == {
         "error": {
             "message": "Selected replacement connection failed",
             "type": "server_error",
             "code": "replacement_unavailable",
         }
     }
+    _, encoded = response.json()["error"]["message"].split("--- Upstream provider diagnostics ---\n", 1)
+    provider = json.loads(encoded.split("\n--- End upstream provider diagnostics ---", 1)[0])
+    assert provider["account_email"] == second_account.email
+    assert provider["account_id"] == second_account.chatgpt_account_id
     assert len(connect_calls) == 2
 
 
@@ -14309,7 +14345,9 @@ async def test_retry_http_bridge_precreated_request_releases_pending_lock_before
             max_age_seconds=300,
         ),
         request_model="gpt-5.1",
-        account=cast(Account, SimpleNamespace(id="acct-retry", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Account, SimpleNamespace(email=None, chatgpt_account_id=None, id="acct-retry", status=AccountStatus.ACTIVE)
+        ),
         upstream=cast(proxy_module.UpstreamWebSocket, _SilentUpstreamWebSocket()),
         upstream_control=proxy_module._WebSocketUpstreamControl(),
         pending_requests=deque(),
@@ -14381,7 +14419,9 @@ async def test_retry_http_bridge_precreated_request_ignores_existing_response_id
             max_age_seconds=300,
         ),
         request_model="gpt-5.1",
-        account=cast(Account, SimpleNamespace(id="acct-race", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Account, SimpleNamespace(email=None, chatgpt_account_id=None, id="acct-race", status=AccountStatus.ACTIVE)
+        ),
         upstream=cast(proxy_module.UpstreamWebSocket, _SilentUpstreamWebSocket()),
         upstream_control=proxy_module._WebSocketUpstreamControl(),
         pending_requests=deque(),
@@ -18443,7 +18483,7 @@ async def test_backend_responses_http_bridge_fails_a_self_excluded_hard_owner_re
     ]
     assert [event["type"] for event in events] == ["error"]
     assert events[0]["error"]["code"] == "invalid_request_error"
-    assert events[0]["error"]["message"] == (
+    assert assert_error_diagnostics(events[0]["error"]["message"]) == (
         f"The '{model}' model is not supported when using Codex with a ChatGPT account."
     )
 

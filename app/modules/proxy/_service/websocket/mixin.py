@@ -63,6 +63,7 @@ from app.core.clients.proxy_websocket import (
     filter_inbound_websocket_headers,
     is_account_neutral_websocket_error_code,
 )
+from app.core.clients.response_metadata import UpstreamResponseMetadata
 from app.core.clock import Clock, Scheduler, clock_for, scheduler_for
 from app.core.errors import (
     PREVIOUS_RESPONSE_MALFORMED_PARAM_REASON,
@@ -486,6 +487,7 @@ from app.modules.proxy.continuity import resolve_required_account_id
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup as DurableBridgeLookup,
 )
+from app.modules.proxy.error_diagnostics import UpstreamErrorDiagnostics
 from app.modules.proxy.helpers import (
     _header_account_id,
     _normalize_error_code,
@@ -1065,6 +1067,29 @@ async def _process_and_forward_upstream_websocket_text(
         message,
         archive_request_id=archive_request_id,
     )
+    diagnostics = None
+    if parsed_frame.event_type in {"response.failed", "error"} or (
+        parsed_frame.payload is not None and isinstance(parsed_frame.payload.get("error"), dict)
+    ):
+        async with pending_lock:
+            diagnostic_request_state = _websocket_archive_request_state_for_payload(
+                pending_requests,
+                response_id=parsed_frame.response_id,
+                payload=parsed_frame.payload,
+                event_type=parsed_frame.event_type,
+            )
+            diagnostics = UpstreamErrorDiagnostics.for_account(
+                account,
+                (diagnostic_request_state.request_log_id or diagnostic_request_state.request_id)
+                if diagnostic_request_state is not None
+                else None,
+                api_key=(diagnostic_request_state.api_key or api_key)
+                if diagnostic_request_state is not None
+                else api_key,
+                model=diagnostic_request_state.model if diagnostic_request_state is not None else None,
+                transport="websocket",
+                provider=UpstreamResponseMetadata.from_websocket(upstream),
+            )
     downstream_text = await proxy._process_upstream_websocket_text(
         text,
         parsed_frame=parsed_frame,
@@ -1081,6 +1106,22 @@ async def _process_and_forward_upstream_websocket_text(
     )
     suppress_downstream_event = upstream_control.suppress_downstream_event
     downstream_texts = upstream_control.downstream_texts
+    if diagnostics is not None:
+        if (
+            diagnostic_request_state is not None
+            and diagnostic_request_state.precreated_replay_reason == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            and diagnostic_request_state.precreated_replay_account_id == account.id
+            and diagnostic_request_state.error_message_override is not None
+        ):
+            diagnostic_request_state.error_message_override = diagnostics.message(
+                diagnostic_request_state.error_message_override
+            )
+        downstream_payload = cast(dict[str, JsonValue], json.loads(downstream_text))
+        downstream_text = json.dumps(diagnostics.payload(downstream_payload), separators=(",", ":"))
+        if downstream_texts is not None:
+            downstream_texts = [
+                json.dumps(diagnostics.payload(json.loads(value)), separators=(",", ":")) for value in downstream_texts
+            ]
     downstream_sequence_request_state = upstream_control.downstream_sequence_request_state
     downstream_sequence_number = upstream_control.downstream_sequence_number
     upstream_control.suppress_downstream_event = False
@@ -2053,7 +2094,11 @@ class _WebSocketMixin:
                                 reject_capability_signal_outside_response_create(
                                     api_key=api_key,
                                     client_metadata=payload.get("client_metadata"),
-                                    client_metadata_values=_websocket_capability_metadata_values(payload),
+                                    client_metadata_values=_websocket_capability_metadata_values(
+                                        payload,
+                                        validate_native_programs=bool(api_key and api_key.automatic_daybreak_routing),
+                                    ),
+                                    request_payload=payload,
                                 )
                             except ProxyResponseError as exc:
                                 async with client_send_lock:
@@ -3164,7 +3209,12 @@ class _WebSocketMixin:
             api_key=refreshed_api_key,
             client_metadata=raw_client_metadata,
             header_values=capability_header_values,
-            client_metadata_values=_websocket_capability_metadata_values(payload),
+            client_metadata_values=_websocket_capability_metadata_values(
+                payload,
+                validate_native_programs=bool(refreshed_api_key and refreshed_api_key.automatic_daybreak_routing),
+            ),
+            request_payload=payload,
+            effective_model=effective_model_for_api_key(refreshed_api_key, None),
         )
         validate_top_level_compaction_trigger_input_shape(payload)
         responses_payload = normalize_responses_request_payload(
@@ -3343,6 +3393,7 @@ class _WebSocketMixin:
                 client_metadata=client_metadata,
             ),
         )
+        source_route_excluded = source_route_excluded or capability_route.require_security_work_authorized
         reservation = await proxy._reserve_websocket_api_key_usage(
             refreshed_api_key,
             request_model=responses_payload.model,
@@ -3876,6 +3927,14 @@ class _WebSocketMixin:
                     payload=exc.payload,
                     error_code=error_code or "upstream_error",
                     error_message=error_message or "Upstream error",
+                    diagnostics=UpstreamErrorDiagnostics.for_account(
+                        account,
+                        request_state.request_log_id or request_state.request_id,
+                        api_key=request_state.api_key or api_key,
+                        model=request_state.model,
+                        transport="websocket",
+                        provider=exc.response_metadata,
+                    ),
                 )
                 return None, None
             except BaseException:
@@ -3903,6 +3962,14 @@ class _WebSocketMixin:
                 payload=last_failover_exc.payload,
                 error_code=error_code or "upstream_error",
                 error_message=error_message or "Upstream error",
+                diagnostics=UpstreamErrorDiagnostics.for_account(
+                    last_failover_account,
+                    request_state.request_log_id or request_state.request_id,
+                    api_key=request_state.api_key or api_key,
+                    model=request_state.model,
+                    transport="websocket",
+                    provider=last_failover_exc.response_metadata,
+                ),
             )
         return None, None
 
@@ -6798,6 +6865,7 @@ class _WebSocketMixin:
         payload: OpenAIErrorEnvelope,
         error_code: str,
         error_message: str,
+        diagnostics: UpstreamErrorDiagnostics | None = None,
     ) -> None:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
@@ -6805,6 +6873,7 @@ class _WebSocketMixin:
         if replay_fallback is not None:
             status_code, payload, error_code, error_message, rejected_account_id = replay_fallback
             account_id = rejected_account_id
+            diagnostics = None
         status_code, payload, error_code, error_message = _sanitize_websocket_connect_failure(
             request_state=request_state,
             status_code=status_code,
@@ -6812,6 +6881,8 @@ class _WebSocketMixin:
             error_code=error_code,
             error_message=error_message,
         )
+        if diagnostics is not None:
+            payload = diagnostics.envelope(payload)
         await proxy._release_websocket_request_state_reservation(request_state)
         await proxy._write_websocket_connect_failure(
             account_id=account_id,

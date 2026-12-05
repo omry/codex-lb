@@ -11,10 +11,10 @@
   "commitConvention": "angular",
   "contributors": [
     {
-      "login": "solid-pixel",
+      "login": "ale-benassi",
       "name": "Alessandro Benassi",
       "avatar_url": "https://avatars.githubusercontent.com/u/18260178?v=4",
-      "profile": "https://github.com/solid-pixel",
+      "profile": "https://github.com/ale-benassi",
       "contributions": [
         "code"
       ]
@@ -1557,6 +1557,17 @@
       "name": "⃟",
       "avatar_url": "https://avatars.githubusercontent.com/u/252236154?v=4",
       "profile": "https://github.com/TheFoolThatDoesntBelongToThisEra",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
+      "login": "omry",
+      "name": "Omry Yadan",
+      "avatar_url": "https://avatars.githubusercontent.com/u/376455?v=4",
+      "profile": "https://github.com/omry",
       "contributions": [
         "code",
         "test",

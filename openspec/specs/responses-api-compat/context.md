@@ -328,3 +328,48 @@ File operations follow the existing pre-visible unary retry policy. The file cli
 For example, an unpinned upload whose account A cannot connect to its proxy can complete through account B, and the resulting file owner pin belongs to B. Finalization of a file pinned to A remains on A. Ambiguous request delivery, body-read failures, and host-wide network failures do not permit cross-account retries.
 
 Finalization may issue several upstream polls within one downstream call. A refused connection on its first poll can still use an eligible fallback account. After a poll has returned `retry` from A, however, a later refused connection must fail the operation on A: the pre-dispatch status of the later request does not undo the earlier poll's account-local progress. This applies even when no file owner pin was found; direct transport polling retains its existing behavior.
+
+Automatic Daybreak routing is opt-in per API key. It recognizes a legacy DBB model or the native Blue selector and reuses the existing account Trusted Cyber eligibility flag. One all-accounts key can therefore serve ordinary and Daybreak requests without custom client markers. Ordinary omission leaves upstream mode defaults unchanged. The same mandatory eligible-pool constraint applies to Responses WebSockets, HTTP Responses and compact. Required HTTP requests use direct subscription transport, avoiding external model sources and bridge socket reuse. Empty eligible pools fail without ordinary fallback. Native-field delivery by a custom Codex provider is a separate compatibility concern (upstream #2580).
+
+## Provider and proxy diagnostics on upstream errors
+
+Forwarded subscription Responses and compact failures retain their original error text, followed by two readable diagnostic blocks. Both blocks are assembled by codex-lb. The first captures provider response evidence and the selected upstream account; the second contains local proxy correlation data. Existing retry suppression and continuity masking still apply, and successful responses gain no diagnostic events.
+
+The provider block uses the returned `x-request-id` and HTTP `Date`, with the date normalized to UTC. On WebSockets, these identify the handshake and are explicitly labelled `websocket_handshake`; they are not presented as per-turn IDs. Missing provider IDs/dates say `unavailable`. A local correlation ID or observation time is never substituted. Response IDs remain in their original error envelopes.
+
+Account/workspace ID and email identify the selected upstream account. Email disclosure is intentional and was explicitly requested by the operator. The local block identifies the codex-lb account and API key by internal ID/name only. It also includes the proxy request ID, UTC error-observation time, model and downstream transport path. API-key secrets, access/refresh tokens, request content and arbitrary headers are excluded.
+
+For example, after the original error text:
+
+```text
+--- Upstream provider diagnostics ---
+{
+  "provider": "OpenAI",
+  "request_id": "req_provider_123",
+  "timestamp": "2026-12-05T06:00:00Z",
+  "metadata_source": "http_response",
+  "account_id": "workspace_456",
+  "account_email": "operator@example.com",
+  "http_status": 403
+}
+--- End upstream provider diagnostics ---
+
+--- CodexLB diagnostics (added by proxy) ---
+{
+  "account_id": "acc_local_123",
+  "request_id": "req_proxy_789",
+  "timestamp": "2026-12-05T06:00:01Z",
+  "api_key": {"id": "key_123", "name": "personal"},
+  "model": "gpt-6-sol",
+  "transport": "http"
+}
+--- End CodexLB diagnostics ---
+```
+
+A retained failure keeps its originating metadata across retries. Starting another transport attempt clears the capture state, so a WebSocket-to-HTTP fallback that receives no HTTP headers cannot inherit the prior handshake's ID/date. Unauthenticated requests are labelled `unauthenticated` instead of inventing an API-key identity.
+
+See [the requirements](spec.md) for the error transports and passthrough contract. External model-source credentials are outside this feature's scope.
+
+### Model-rejection replay support evidence
+
+The original attempt's formatted diagnostic text stays with its existing retained model-rejection message. For example, if account A rejects a model before response creation and no replacement remains, the returned error keeps A's account identity and socket-handshake request ID. Selecting replacement B still clears A's retained fallback, so B owns a later connection failure. This reuses the current replay state rather than adding another account or header cache.

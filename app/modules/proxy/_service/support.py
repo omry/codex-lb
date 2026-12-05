@@ -671,10 +671,18 @@ def _request_log_client_fields(
 
 
 class _RetryableStreamError(Exception):
-    def __init__(self, code: str, error: UpstreamError, *, exclude_account: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        error: UpstreamError,
+        *,
+        exclude_account: bool = False,
+        downstream_error: UpstreamError | None = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
+        self.downstream_error = downstream_error if downstream_error is not None else error
         self.exclude_account = exclude_account
 
 
@@ -852,10 +860,12 @@ class _TransientStreamError(Exception):
         *,
         preserve_on_selection_exhausted: bool = False,
         account_health_error: bool = False,
+        downstream_error: UpstreamError | None = None,
     ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
+        self.downstream_error = downstream_error if downstream_error is not None else error
         self.preserve_on_selection_exhausted = preserve_on_selection_exhausted
         self.account_health_error = account_health_error
 
@@ -1216,6 +1226,7 @@ class _WebSocketRequestState:
     bridge_soft_capacity_reroute_allowed: bool = False
     error_code_override: str | None = None
     error_message_override: str | None = None
+    error_downstream_message_override: str | None = None
     error_type_override: str | None = None
     error_param_override: OpenAIErrorParam | JsonValue | None = None
     failure_phase_override: str | None = None
@@ -1605,6 +1616,7 @@ class _DownstreamWebSocketActivity:
 def _clear_websocket_request_error_overrides(request_state: _WebSocketRequestState) -> None:
     request_state.error_code_override = None
     request_state.error_message_override = None
+    request_state.error_downstream_message_override = None
     request_state.error_type_override = None
     request_state.error_param_override = None
     request_state.failure_phase_override = None

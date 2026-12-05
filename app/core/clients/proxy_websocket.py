@@ -54,6 +54,7 @@ from app.core.clients.proxy import (
     _openai_error_detail,
     filter_inbound_headers,
 )
+from app.core.clients.response_metadata import UpstreamResponseMetadata
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.conversation_archive import archive_bytes, archive_text
@@ -983,6 +984,9 @@ async def _connect_upstream_websocket(
             raise ProxyResponseError(
                 status_code if policy.preserve_handshake_status else 502,
                 openai_error(error_code, message, error_type="server_error"),
+                response_metadata=UpstreamResponseMetadata.from_headers(
+                    exc.handshake_headers or {}, exc.status_code, source="websocket_handshake"
+                ),
                 failure_phase="connect",
                 # Carry the client's dispatch provenance across the sanitizing
                 # boundary: a typed connector failure against the routed proxy
@@ -1144,6 +1148,9 @@ async def _connect_upstream_websocket(
         raise ProxyResponseError(
             status_code,
             payload,
+            response_metadata=UpstreamResponseMetadata.from_headers(
+                response.headers, response.status_code, source="websocket_handshake"
+            ),
             failure_phase="connect",
             # A 5xx upgrade rejection is the edge refusing to carry websockets
             # at all. The sanitized code cannot carry that provenance: this
@@ -1255,6 +1262,9 @@ def _native_websocket_handshake_error(
     return ProxyResponseError(
         status_code if policy.preserve_handshake_status else 502,
         payload,
+        response_metadata=UpstreamResponseMetadata.from_headers(
+            dict(exc.headers), exc.status_code, source="websocket_handshake"
+        ),
         failure_phase="connect",
         retryable_same_contract=exc.retryable_same_contract,
         failure_detail="native_websocket_pre_dispatch" if exc.retryable_same_contract else "transport_error",

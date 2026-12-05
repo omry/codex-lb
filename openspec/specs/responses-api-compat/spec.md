@@ -3,7 +3,9 @@
 ## Purpose
 
 Define Responses API compatibility contracts so Codex, OpenCode, and OpenAI-style clients preserve expected behavior.
+
 ## Requirements
+
 ### Requirement: Use prompt_cache_key as OpenAI cache affinity
 For OpenAI-style `/v1/responses`, `/v1/responses/compact`, and chat-completions requests mapped onto Responses, the service MUST treat a non-empty `prompt_cache_key` as the bounded upstream account affinity key for prompt-cache correctness even when a `session_id` header is present. OpenAI-style route wiring MUST NOT upgrade those requests to durable `CODEX_SESSION` affinity by default. This affinity MUST apply even when dashboard `sticky_threads_enabled` is disabled, the service MUST continue forwarding the same `prompt_cache_key` upstream unchanged, and the stored affinity MUST expire after the configured freshness window so older keys can rebalance. The freshness window MUST come from dashboard settings so operators can adjust it without restart.
 
@@ -3628,21 +3630,15 @@ forwarding compact requests upstream.
 
 ### Requirement: Preserve raw backend stream error frames when contract mode is disabled
 
-The proxy MUST preserve raw backend stream error frames when contract mode is
-disabled. When the proxy serves `POST /backend-api/codex/responses` with
-`enforce_openai_sdk_contract=False`, it MUST forward upstream HTTP SSE frames
-with `type: "error"` unchanged on the stream. In this mode, no
-`response.failed` synthesis is allowed before `yield` for those upstream frames.
+The proxy MUST preserve raw backend stream error frame shapes when contract mode is disabled. When serving `POST /backend-api/codex/responses` with `enforce_openai_sdk_contract=False`, it MUST retain upstream HTTP SSE `type: "error"` events instead of synthesizing `response.failed` before yielding them. It MUST preserve upstream fields and the original message text, with the account-diagnostic suffix required for forwarded subscription errors.
 
 #### Scenario: Raw backend error passthrough
-
-- **GIVEN** a streaming HTTP upstream response emits:
-  `data: {"type":"error","sequence_number":"error","error_type":"server_error",...}`
+- **GIVEN** an upstream SSE event with `type="error"`, `sequence_number="error"`, `error_type="server_error"` and a message
 - **AND** request handling sets `enforce_openai_sdk_contract=False`
-- **WHEN** the proxy forwards that upstream event in the public stream
-- **THEN** the downstream event MUST remain an `error` event
-- **AND** `sequence_number`, `error_type`, and message fields from upstream must remain unchanged
-- **AND** the event SHOULD NOT be rewritten into `response.failed` in the same stream step
+- **WHEN** the proxy forwards the event downstream
+- **THEN** it remains an `error` event with the original sequence number, error type and original message text
+- **AND** only the required diagnostic suffix is appended to its message
+- **AND** it is not rewritten into `response.failed` in the same stream step
 
 ### Requirement: Keep default contract shaping enabled unless explicitly disabled
 
@@ -10896,3 +10892,109 @@ SDK parser failure.
 - **WHEN** the bridge settles the turn
 - **THEN** it emits one terminal `response.failed` event
 - **AND** that terminal event includes a stable `response.id`
+
+### Requirement: Automatic Daybreak request recognition
+For an opted-in authenticated key, Responses WebSocket, HTTP Responses and compact requests MUST require Trusted Cyber accounts for `gpt-daybreak-blue-latest` or native `access_programs.cyber = "daybreak_blue"`. It MUST preserve native fields, key scope, ownership and inherited constraints. Ordinary requests MUST use normal routing. Invalid native selectors MUST fail before dispatch. Opted-out keys MUST retain existing behavior.
+
+#### Scenario: One key supports ordinary and Daybreak requests
+- **GIVEN** a key permits ordinary and Trusted Cyber accounts and enables automatic routing
+- **WHEN** a native Blue frame arrives without a custom marker
+- **THEN** selection requires Trusted Cyber eligibility before opening upstream
+- **AND** the upstream payload retains the native program
+
+#### Scenario: Legacy and ordinary requests
+- **WHEN** the same enabled key requests the legacy Daybreak model
+- **THEN** it uses the restricted eligible pool
+- **AND** a generic model without a Daybreak selector uses its ordinary pool
+
+#### Scenario: HTTP Responses and compact
+- **WHEN** an enabled key sends a legacy or native Daybreak request over HTTP Responses or compact
+- **THEN** initial selection and all retries require an eligible Trusted Cyber account within the key scope
+- **AND** native fields and account ownership are preserved
+- **AND** an empty eligible pool fails without ordinary or external model-source dispatch
+
+#### Scenario: Safe replay retains the requirement
+- **WHEN** a verified fresh replay contains only a supported native access-program selector and otherwise account-neutral data
+- **THEN** the selector does not itself prevent retry to another eligible account
+- **AND** owned continuation data still prevents cross-account replay
+
+#### Scenario: Invalid automatic native selection
+- **WHEN** an opted-in key sends a malformed, duplicate, conflicting or unsupported native selector
+- **THEN** the request fails before upstream dispatch
+- **AND** Red is not treated as Blue
+- **AND** explicit standard conflicts with a legacy or custom Daybreak marker
+
+#### Scenario: Equivalent HTTP paths
+- **WHEN** a Daybreak request uses a supported Responses alias or a trailing slash on Responses or compact
+- **THEN** the same native eligibility and forwarding contract applies
+
+#### Scenario: API-key enforced Daybreak model
+- **WHEN** an enabled key enforces `gpt-daybreak-blue-latest` on a generic Responses or compact request
+- **THEN** selection and retries MUST require Trusted Cyber eligibility within the key scope
+- **AND** an explicit native `standard` selector MUST fail as a conflict before dispatch
+- **AND** unrelated WebSocket control frames without selectors MUST retain their existing behavior
+
+### Requirement: Forwarded subscription errors identify the selected account
+
+When a selected subscription account produces an error returned downstream by Responses or compact, the proxy MUST preserve the upstream message text and append two separate diagnostic blocks. The upstream block MUST be headed `--- Upstream provider diagnostics ---`, closed by `--- End upstream provider diagnostics ---`, and contain provider name, the actual returned provider `request_id`, provider response `timestamp`, `metadata_source`, upstream account/workspace `account_id`, and `account_email`. Returned HTTP status MUST be included when known. Missing provider IDs or timestamps MUST be represented as `unavailable`; proxy correlation IDs and locally generated timestamps MUST NOT be substituted. WebSocket handshake IDs/dates MUST be labelled as `websocket_handshake` metadata, not per-turn identifiers.
+
+The CodexLB block MUST be headed `--- CodexLB diagnostics (added by proxy) ---`, closed by `--- End CodexLB diagnostics ---`, and contain the stable local `account_id`, proxy `request_id` when available, UTC error-observation `timestamp`, API-key internal ID and name when authenticated, and model and transport path when known. It MUST NOT contain API-key secrets, access or refresh tokens, arbitrary headers or request content. Account email exposure in the provider block is intentional. The diagnostics MUST refer to the account and provider response that produced that failure, including retained errors returned after retry exhaustion. The proxy MUST preserve error code, type, status and event shape. Existing continuity-error masking and retry suppression MUST remain in force. This behavior MUST cover HTTP JSON, HTTP SSE, HTTP bridge and direct Responses WebSocket failures.
+
+#### Scenario: Cybersecurity denial identifies its account
+- **WHEN** OpenAI returns a cybersecurity-risk denial for a selected account
+- **AND** that failure is forwarded downstream
+- **THEN** the original denial is followed by distinct provider and CodexLB blocks
+- **AND** the provider block identifies the upstream account and email while the proxy block identifies the local account and API key without its secret
+- **AND** the code, type and HTTP status or terminal event shape remain unchanged
+
+#### Scenario: Exhausted retry retains failure attribution
+- **WHEN** a failed upstream attempt is retained and later returned after selection or retry exhaustion
+- **THEN** the diagnostics retain the account, provider response metadata and observation timestamp of that failure
+- **AND** they do not name a replacement account or use its response headers
+
+#### Scenario: Successful requests do not gain diagnostics
+- **WHEN** an upstream attempt succeeds or a failed attempt is suppressed for a safe retry
+- **THEN** the proxy does not introduce a downstream error or diagnostic event for that attempt
+
+#### Scenario: Missing provider metadata is not fabricated
+- **WHEN** an upstream failure has no returned request ID or response date
+- **THEN** those upstream fields display `unavailable`
+- **AND** the CodexLB block still supplies its own request correlation and UTC observation time
+
+#### Scenario: Persistent socket metadata identifies the handshake scope
+- **WHEN** a response error arrives over an established upstream WebSocket
+- **THEN** returned handshake request ID and date are labelled `websocket_handshake`
+- **AND** the proxy does not present a local correlation or response ID as the provider request ID
+
+### Requirement: Retained model rejection diagnostics preserve the originating attempt
+
+When a pre-created Responses WebSocket model rejection is retained because no replacement account is available, the proxy MUST preserve that attempt's provider and CodexLB diagnostic blocks with the original error. Selecting a replacement MUST retain the existing behavior of clearing the original model fallback before the replacement attempt starts. The proxy MUST NOT append duplicate diagnostic blocks.
+
+#### Scenario: No replacement remains after a model rejection
+- **GIVEN** an upstream account rejects a model before response creation
+- **AND** no eligible replacement account remains
+- **WHEN** the proxy returns the retained model rejection
+- **THEN** its original message and diagnostic blocks identify the rejecting account and that socket's actual handshake metadata
+- **AND** exactly one provider block and one CodexLB block are present
+
+#### Scenario: A selected replacement fails
+- **GIVEN** a model-rejecting account is replaced by another selected account
+- **WHEN** the replacement connection fails
+- **THEN** the terminal error and diagnostics belong to the selected replacement
+- **AND** the earlier model-rejection fallback is not restored
+
+### Requirement: Diagnostic formatting preserves provider error classification
+
+The proxy MUST use the original provider error for retry, replay, settlement and account-health decisions. Diagnostic account, model and API-key metadata MUST NOT change those decisions. When a retained upstream failure is emitted, the proxy MUST render its own attempt's diagnostics exactly once.
+
+#### Scenario: Exact model rejection remains retryable
+- **GIVEN** an upstream account returns the exact model-entitlement rejection
+- **AND** another eligible account is available
+- **WHEN** the request retries before downstream output
+- **THEN** diagnostic formatting does not prevent the existing bounded account replacement
+
+#### Scenario: Metadata contains classifier keywords
+- **GIVEN** the API-key name contains an upstream capacity-classification phrase
+- **WHEN** a provider rejects a request without that phrase
+- **THEN** account-health and retry decisions use only the original provider error
+- **AND** downstream diagnostics still show the API-key name

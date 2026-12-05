@@ -65,7 +65,8 @@ class CodexTransportError(RuntimeError):
         # boundary so callers can classify edge-level rejections (for
         # example Cloudflare browser challenges) that the sanitized message
         # and status alone cannot prove. In-process only; never surfaced to
-        # clients.
+        # clients wholesale. Diagnostics may expose the allowlisted provider
+        # request ID and response date, never arbitrary handshake headers.
         self.handshake_headers = handshake_headers
         self.handshake_message = handshake_message
 

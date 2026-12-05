@@ -112,6 +112,7 @@ from app.modules.proxy.work_admission import AdmissionLease
 from app.modules.request_logs.repository import PreviousResponseOwnerRecord, RequestLogsRepository
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from app.modules.usage.updater import UsageUpdater
+from tests.error_diagnostics import assert_error_diagnostics
 from tests.simulation.virtual_time import VirtualClock
 from tests.unit._proxy_test_helpers import runtime_basic_auth_url
 from tests.unit.hypothesis_strategies import json_objects, json_values
@@ -14242,6 +14243,23 @@ async def test_stream_with_retry_honors_explicit_upstream_transport_override(mon
     assert captured["override"] == "http"
 
 
+def _assert_error_with_account_diagnostics(actual_line: str, original_line: str, account_id: str) -> None:
+    actual = parse_sse_data_json(actual_line)
+    original = parse_sse_data_json(original_line)
+    assert actual is not None and original is not None
+    actual_error = actual.get("error", actual)
+    original_error = original.get("error", original)
+    assert isinstance(actual_error, dict) and isinstance(original_error, dict)
+    message = actual_error["message"]
+    assert isinstance(message, str)
+    original_message = message.split("\n\n--- Upstream provider diagnostics ---\n", 1)[0]
+    _, encoded = message.split("\n\n--- CodexLB diagnostics (added by proxy) ---\n", 1)
+    assert original_message == original_error["message"]
+    assert json.loads(encoded.removesuffix("\n--- End CodexLB diagnostics ---"))["account_id"] == account_id
+    actual_error["message"] = original_message
+    assert actual == original
+
+
 @pytest.mark.asyncio
 async def test_service_stream_responses_preserves_raw_codex_error_after_created(monkeypatch):
     settings = _make_proxy_settings()
@@ -14299,7 +14317,7 @@ async def test_service_stream_responses_preserves_raw_codex_error_after_created(
 
     assert captured["enforce_openai_sdk_contract"] is False
     assert len(chunks) >= 2
-    assert chunks[1] == raw_error_line
+    _assert_error_with_account_diagnostics(chunks[1], raw_error_line, account.id)
     error_payload = parse_sse_data_json(chunks[1])
     assert error_payload is not None
     assert error_payload["type"] == "error"
@@ -14443,7 +14461,8 @@ async def test_service_stream_responses_records_typeless_raw_codex_error_first(m
         )
     ]
 
-    assert chunks == [raw_error_line]
+    assert len(chunks) == 1
+    _assert_error_with_account_diagnostics(chunks[0], raw_error_line, account.id)
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["status"] == "error"
     assert request_logs.calls[0]["error_code"] == "invalid_request_error"
@@ -14501,8 +14520,11 @@ async def test_stream_once_records_top_level_raw_codex_error_first(monkeypatch):
         ):
             chunks.append(chunk)
 
-    assert chunks == [raw_error_line]
+    assert len(chunks) == 1
+    _assert_error_with_account_diagnostics(chunks[0], raw_error_line, account.id)
     assert exc_info.value.code == "rate_limit_exceeded"
+    failure_payload = parse_sse_data_json(chunks[0])
+    assert failure_payload is not None
     assert exc_info.value.error == {"message": "OpenCode stream failed"}
     assert settlement.status == "error"
     assert settlement.error == {"message": "OpenCode stream failed"}
@@ -14856,10 +14878,11 @@ async def test_service_stream_responses_records_typeless_raw_codex_error_after_c
         )
     ]
 
-    assert chunks == [
-        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_typeless_raw_error"}}\n\n',
-        raw_error_line,
-    ]
+    assert len(chunks) == 2
+    assert chunks[0] == (
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_typeless_raw_error"}}\n\n'
+    )
+    _assert_error_with_account_diagnostics(chunks[1], raw_error_line, account.id)
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["status"] == "error"
     assert request_logs.calls[0]["error_code"] == "rate_limit_exceeded"
@@ -15048,7 +15071,7 @@ async def test_http_bridge_preserves_raw_error_event_when_sdk_contract_disabled(
     assert event_queue is not None
     forwarded = await asyncio.wait_for(event_queue.get(), timeout=1.0)
     assert forwarded is not None
-    assert parse_sse_data_json(forwarded) == raw_payload
+    _assert_error_with_account_diagnostics(forwarded, "data: " + json.dumps(raw_payload) + "\n\n", session.account.id)
     assert await asyncio.wait_for(event_queue.get(), timeout=1.0) is None
 
 
@@ -15115,7 +15138,7 @@ async def test_http_bridge_model_rejection_releases_old_account_create_lease_bef
     assert isinstance(forwarded_event, dict)
     assert forwarded_event["type"] == "response.failed"
     forwarded_response = cast(dict[str, JsonValue], forwarded_event["response"])
-    assert forwarded_response["error"] == rejection["error"]
+    assert assert_error_diagnostics(forwarded_response["error"]) == rejection["error"]
     assert await request_state.event_queue.get() is None
 
 
@@ -15176,7 +15199,7 @@ async def test_http_bridge_does_not_replay_id_bearing_account_model_failure(monk
     assert request_state.event_queue is not None
     forwarded = await request_state.event_queue.get()
     assert forwarded is not None
-    assert parse_sse_data_json(forwarded) == rejection
+    assert assert_error_diagnostics(parse_sse_data_json(forwarded)) == rejection
     assert await request_state.event_queue.get() is None
 
 
@@ -15237,7 +15260,7 @@ async def test_http_bridge_does_not_replay_id_bearing_auth_failure(monkeypatch):
     assert request_state.event_queue is not None
     forwarded = await request_state.event_queue.get()
     assert forwarded is not None
-    assert parse_sse_data_json(forwarded) == failure
+    assert assert_error_diagnostics(parse_sse_data_json(forwarded)) == failure
     assert await request_state.event_queue.get() is None
 
 
@@ -15319,7 +15342,7 @@ async def test_http_bridge_retires_replacement_session_after_replay_setup_failur
     forwarded_response = cast(dict[str, JsonValue], forwarded_event["response"])
     forwarded_error = cast(dict[str, JsonValue], forwarded_response["error"])
     assert forwarded_error["code"] == "replacement_lease_failed"
-    assert forwarded_error["message"] == "Replacement response-create lease failed"
+    assert assert_error_diagnostics(forwarded_error["message"]) == "Replacement response-create lease failed"
     assert await request_state.event_queue.get() is None
 
 
@@ -20192,7 +20215,7 @@ async def test_stream_responses_first_idle_timeout_surfaces_timeout_when_no_fail
     event = json.loads(chunks[-1].split("data: ", 1)[1])
     assert event["type"] == "response.failed"
     assert event["response"]["error"]["code"] == "stream_idle_timeout"
-    assert event["response"]["error"]["message"] == "idle"
+    assert assert_error_diagnostics(event["response"]["error"]["message"]) == "idle"
     assert seen_excluded_account_ids == [set(), {account.id}]
     record_error.assert_not_awaited()
     record_success.assert_not_awaited()
@@ -20414,7 +20437,7 @@ async def test_stream_responses_confirmed_proxy_connect_failure_preserves_origin
     event = json.loads(chunks[0].split("data: ", 1)[1])
     assert event["type"] == "response.failed"
     assert event["response"]["error"]["code"] == "upstream_unavailable"
-    assert event["response"]["error"]["message"] == "original sanitized proxy failure"
+    assert assert_error_diagnostics(event["response"]["error"]["message"]) == "original sanitized proxy failure"
     assert selections == [set(), {account.id}]
     assert record_error_backoff_accounts == [account]
     record_error.assert_not_awaited()
@@ -20474,7 +20497,7 @@ async def test_stream_responses_confirmed_proxy_connect_failure_keeps_file_owner
 
     event = json.loads(chunks[0].split("data: ", 1)[1])
     assert event["type"] == "response.failed"
-    assert event["response"]["error"]["message"] == "file owner proxy unavailable"
+    assert assert_error_diagnostics(event["response"]["error"]["message"]) == "file owner proxy unavailable"
     # The file-pinned request must never cross to the alternate account.
     assert len(selections) == 1
     record_error_backoff.assert_awaited_once_with(owner)
@@ -20523,7 +20546,7 @@ async def test_stream_responses_ambiguous_dispatch_transport_failure_is_not_repl
 
     event = json.loads(chunks[-1].split("data: ", 1)[1])
     assert event["type"] == "response.failed"
-    assert event["response"]["error"]["message"] == "dispatch outcome is unknown"
+    assert assert_error_diagnostics(event["response"]["error"]["message"]) == "dispatch outcome is unknown"
     select_account.assert_awaited_once()
     record_error_backoff.assert_not_awaited()
 
@@ -20964,7 +20987,7 @@ async def test_stream_websocket_network_drop_rotates_generation_for_next_request
     assert len(failed) == 2
     failed_terminal = parse_sse_data_json(failed[-1])
     assert failed_terminal is not None
-    assert cast(dict[str, JsonValue], failed_terminal["response"])["error"] == {
+    assert assert_error_diagnostics(cast(dict[str, JsonValue], failed_terminal["response"])["error"]) == {
         "code": "proxy_network_unavailable",
         "message": "websocket receive failed",
         "type": "server_error",
@@ -21667,8 +21690,12 @@ async def test_stream_responses_security_work_retry_exhaustion_logs_useragent(mo
     monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
     monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(side_effect=lambda account, **kwargs: account))
 
-    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
         del payload, headers, access_token, account_id, base_url, raise_for_status
+        kwargs["response_metadata"].record(
+            {"x-request-id": "req_denied_account", "date": "Sat, 05 Dec 2026 06:00:00 GMT"},
+            403,
+        )
         yield (
             "data: "
             + json.dumps(
@@ -21702,6 +21729,11 @@ async def test_stream_responses_security_work_retry_exhaustion_logs_useragent(mo
     event = json.loads(chunks[-1].split("data: ", 1)[1])
     assert event["type"] == "response.failed"
     assert event["response"]["error"]["code"] == "security_work_authorization_required"
+    assert event["response"]["error"]["message"].startswith(cyber_message)
+    assert '"account_id": "acc_regular_security_exhausted"' in event["response"]["error"]["message"]
+    assert '"request_id": "req_denied_account"' in event["response"]["error"]["message"]
+    assert event["response"]["error"]["message"].count("--- Upstream provider diagnostics ---") == 1
+    assert event["response"]["error"]["message"].count("--- CodexLB diagnostics (added by proxy) ---") == 1
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[-1]["account_id"] is None
     assert request_logs.calls[-1]["error_code"] == "security_work_authorization_required"
@@ -22758,7 +22790,10 @@ async def test_http_bridge_recovery_lane_does_not_retry_security_work_on_another
     assert original_failure_block is not None
     original_failure = json.loads(original_failure_block.split("data: ", 1)[1])
     assert original_failure["type"] == "response.failed"
-    assert original_failure["response"]["error"]["message"] == cyber_message
+    assert original_failure["response"]["error"]["message"].startswith(
+        cyber_message + "\n\n--- Upstream provider diagnostics ---\n"
+    )
+    assert '"account_id": "acc_bridge_security_recovery"' in original_failure["response"]["error"]["message"]
     assert await request_state.event_queue.get() is None
 
 
@@ -23083,7 +23118,10 @@ async def test_http_bridge_reports_missing_security_work_pool_before_original_wa
     assert missing_pool_warning["warning"]["code"] == "no_security_work_authorized_accounts"
     assert missing_pool_warning["warning"]["action"] == "forward_original_security_work_error"
     assert original_failure["type"] == "response.failed"
-    assert original_failure["response"]["error"]["message"] == cyber_message
+    assert original_failure["response"]["error"]["message"].startswith(
+        cyber_message + "\n\n--- Upstream provider diagnostics ---\n"
+    )
+    assert '"account_id": "acc_bridge_security_missing_pool"' in original_failure["response"]["error"]["message"]
     assert await request_state.event_queue.get() is None
 
 
@@ -24983,7 +25021,9 @@ async def test_connect_proxy_websocket_surfaces_selected_replacement_failure_aft
     assert websocket_send_call is not None
     sent = json.loads(websocket_send_call.args[0])
     assert sent["status"] == failure_status
-    assert sent["error"] == {
+    # OAuth refresh contention is a proxy-generated failure, not a provider response.
+    actual_error = assert_error_diagnostics(sent["error"]) if failure_kind != "refresh" else sent["error"]
+    assert actual_error == {
         "message": failure_message,
         "type": "server_error",
         "code": failure_code,
@@ -41195,7 +41235,9 @@ async def test_stream_midstream_core_eof_with_previous_response_id_fails_closed(
     assert created["type"] == "response.created"
     assert failed["type"] == "response.failed"
     assert failed["response"]["error"]["code"] == "stream_incomplete"
-    assert failed["response"]["error"]["message"] == "Upstream closed stream without completion"
+    assert (
+        assert_error_diagnostics(failed["response"]["error"]["message"]) == "Upstream closed stream without completion"
+    )
     assert request_logs.lookup_calls == [("resp_parent", None, "sid-stream")]
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["error_code"] == "stream_incomplete"
@@ -53225,7 +53267,7 @@ async def test_stream_with_retry_rewrites_terminal_error_after_unvalidated_delta
 
     terminal = json.loads(chunks[-1].split("data: ", 1)[1])
     assert terminal["type"] == "response.failed"
-    assert terminal["response"]["error"]["message"] == "upstream exploded"
+    assert assert_error_diagnostics(terminal["response"]["error"]["message"]) == "upstream exploded"
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["status"] == "error"
 
@@ -53370,7 +53412,7 @@ async def test_stream_with_retry_rewrites_malformed_error_when_it_is_the_first_f
     assert chunks
     terminal = json.loads(chunks[-1].split("data: ", 1)[1])
     assert terminal["type"] == "response.failed"
-    assert terminal["response"]["error"]["message"] == "upstream exploded first"
+    assert assert_error_diagnostics(terminal["response"]["error"]["message"]) == "upstream exploded first"
     assert terminal["response"]["error"]["code"] == "upstream_error"
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["status"] != "success"
@@ -54401,7 +54443,7 @@ async def test_process_and_forward_upstream_websocket_text_keeps_the_socket_for_
 
     assert should_stop_reader is False
     upstream_close.assert_not_awaited()
-    assert downstream.sent_text == [text]
+    assert [assert_error_diagnostics(json.loads(value)) for value in downstream.sent_text] == [json.loads(text)]
     race.assert_accepted_replay_refused()
     finalize_request_state.assert_awaited_once()
 
@@ -55796,6 +55838,7 @@ async def test_stream_responses_owner_bound_burst_429_surfaces_original_after_bo
 
     assert excinfo.value.status_code == 429
     assert excinfo.value.payload == {"error": {"message": _BURST_429_MESSAGE}}
+    assert assert_error_diagnostics(excinfo.value.downstream_payload) == {"error": {"message": _BURST_429_MESSAGE}}
     # Upstream sent no Retry-After: the surfaced 429 still tells the client when to come back.
     assert excinfo.value.retry_after_seconds == 5
     assert len(attempted_account_ids) == BURST_SAME_ACCOUNT_MAX_RETRIES + 1

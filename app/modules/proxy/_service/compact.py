@@ -69,6 +69,7 @@ from app.modules.proxy.continuity import (
     resolve_required_account_id,
     without_http_bridge_session_affinity_headers,
 )
+from app.modules.proxy.error_diagnostics import UpstreamErrorDiagnostics
 from app.modules.proxy.helpers import (
     _header_account_id,
     _normalize_error_code,
@@ -780,6 +781,7 @@ class _CompactMixin:
         client_ip: str | None = None,
         forwarded_request: bool = False,
         forwarded_file_owner_account_id: str | None = None,
+        require_trusted_cyber: bool = False,
     ) -> CompactResponsePayload:
         proxy = cast(_CompactServiceProtocol, self)
         _maybe_log_proxy_request_payload("compact", payload, headers)
@@ -1292,7 +1294,7 @@ class _CompactMixin:
             # owner-bound handling instead of moving the history to another
             # account.
             owner_quota_failover_eligible = False
-            require_security_work_authorized = False
+            require_security_work_authorized = require_trusted_cyber
             estimated_lease_tokens = _estimated_lease_tokens_from_request_usage_budget(
                 estimate_api_key_request_usage(payload)
             )
@@ -1319,6 +1321,7 @@ class _CompactMixin:
                 if not account:
                     if (
                         require_security_work_authorized
+                        and not require_trusted_cyber
                         and selection.error_code == _no_security_work_authorized_accounts_code()
                         and last_exc is not None
                     ):
@@ -1734,6 +1737,15 @@ class _CompactMixin:
                                 upstream_error_code=_proxy_response_error_code(exc),
                             )
                             raise compact_continuity_error from exc
+                        diagnostics = UpstreamErrorDiagnostics.for_account(
+                            account,
+                            request_id,
+                            api_key=api_key,
+                            model=payload.model,
+                            transport="http",
+                            provider=exc.response_metadata,
+                        )
+                        exc.downstream_payload = diagnostics.envelope(exc.payload)
                         if exc.status_code == 401:
                             if refresh_retry_used:
                                 try:
