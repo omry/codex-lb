@@ -37,6 +37,7 @@ from app.core.clients.proxy_websocket import (
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
 )
+from app.core.clients.response_metadata import UpstreamResponseMetadata
 from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler, clock_for, scheduler_for
 from app.core.errors import response_failed_event
 from app.core.openai.models import OpenAIEvent
@@ -50,7 +51,12 @@ from app.core.usage.live_hub import publish_live_usage
 from app.core.usage.live_snapshots import EVENT_MARKER, parse_rate_limit_event_text
 from app.core.utils.request_id import reset_request_id, set_request_id
 from app.core.utils.shared_future import wait_on_shared_future
-from app.core.utils.sse import format_sse_event, format_sse_event_from_text, parse_sse_data_json_text
+from app.core.utils.sse import (
+    format_sse_event,
+    format_sse_event_from_text,
+    parse_sse_data_json,
+    parse_sse_data_json_text,
+)
 from app.db.models import Account
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
@@ -217,6 +223,7 @@ from app.modules.proxy.affinity import (
     _extract_model_class,
 )
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
+from app.modules.proxy.error_diagnostics import UpstreamErrorDiagnostics
 from app.modules.proxy.helpers import (
     _normalize_error_code,
     is_upstream_model_capacity_error,
@@ -2649,6 +2656,13 @@ class _HTTPBridgeUpstreamEventsMixin:
         clock: Clock,
     ) -> None:
         original_text = text
+        diagnostic_account = session.account
+        diagnostic_provider = (
+            UpstreamResponseMetadata.from_websocket(session.upstream)
+            if event_type in {"response.failed", "error"}
+            or (payload is not None and isinstance(payload.get("error"), dict))
+            else None
+        )
         error_message = _websocket_event_error_message(event_type, payload)
         is_typeless_error_event = (
             isinstance(payload, dict)
@@ -4315,6 +4329,22 @@ class _HTTPBridgeUpstreamEventsMixin:
                     terminal_pre_response_frame=True,
                 )
                 terminal_poison_detail = await self._http_bridge_effective_anchor_poison_detail(session, error_code)
+
+        if (
+            event_type in {"response.failed", "error"}
+            and (public_payload := parse_sse_data_json(event_block)) is not None
+        ):
+            diagnostics = UpstreamErrorDiagnostics.for_account(
+                diagnostic_account,
+                (matched_request_state.request_log_id or matched_request_state.request_id)
+                if matched_request_state is not None
+                else None,
+                api_key=matched_request_state.api_key if matched_request_state is not None else None,
+                model=matched_request_state.model if matched_request_state is not None else session.request_model,
+                transport="http_bridge",
+                provider=diagnostic_provider,
+            )
+            event_block = format_sse_event(diagnostics.payload(public_payload))
 
         matched_event_queue = (
             completed_event_queue

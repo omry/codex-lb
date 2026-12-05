@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 import app.modules.proxy.api as proxy_api
@@ -10,6 +12,7 @@ import app.modules.proxy.service as proxy_service
 from app.core.auth import generate_unique_account_id
 from app.core.clients.proxy import ProxyResponseError
 from app.core.errors import openai_error
+from app.core.openai.model_registry import get_model_registry
 from app.core.openai.models import CompactResponsePayload
 from app.db.models import Account, ApiKey, ApiKeyUsageReservation
 from app.db.session import SessionLocal
@@ -132,6 +135,112 @@ async def test_http_daybreak_uses_eligible_account_within_key_scope(async_client
     assert calls[0][1]["model"] == payload["model"]
     if identifier == "native":
         assert calls[0][1]["access_programs"] == payload["access_programs"]
+
+
+@pytest.mark.parametrize("path", [ROUTES[0], ROUTES[3]])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "catalog_state",
+    ["never_advertised", "advertised", "withdrawn", "restored", "outside_key_scope"],
+)
+async def test_http_daybreak_legacy_model_catalog_reproduction(async_client, monkeypatch, path, enabled, catalog_state):
+    headers = await _setup(async_client, enabled=enabled)
+    calls = _install_upstream(monkeypatch, forbid_sources=enabled)
+    registry = get_model_registry()
+    ordinary_model = replace(registry.get_models_with_fallback()["gpt-5.4"], slug="gpt-5.1")
+    blue_model = replace(ordinary_model, slug="gpt-daybreak-blue-latest")
+    async with SessionLocal() as session:
+        accounts = list((await session.scalars(select(Account))).all())
+    active_plans = {account.id: account.plan_type for account in accounts}
+
+    async def refresh_catalog(*, advertise_blue: bool) -> None:
+        per_account = {
+            account.id: (
+                account.plan_type,
+                [ordinary_model, blue_model]
+                if advertise_blue and (catalog_state != "outside_key_scope" or account.id == "blue-out")
+                else [ordinary_model],
+            )
+            for account in accounts
+        }
+        await registry.update(
+            {"plus": [ordinary_model, blue_model] if advertise_blue else [ordinary_model]},
+            per_account_results=per_account,
+            active_account_plans=active_plans,
+        )
+
+    if catalog_state in {"withdrawn", "restored"}:
+        await refresh_catalog(advertise_blue=True)
+        await refresh_catalog(advertise_blue=False)
+    await refresh_catalog(advertise_blue=catalog_state not in {"never_advertised", "withdrawn"})
+
+    response = await async_client.post(path, json=_payload("legacy"), headers=headers)
+    if catalog_state in {"withdrawn", "outside_key_scope"}:
+        assert "no_plan_support_for_model" in response.text, response.text
+        assert "No accounts with a plan supporting model 'gpt-daybreak-blue-latest'" in response.text
+        assert calls == [], "The rejected request must never reach upstream"
+    else:
+        assert response.status_code == 200, response.text
+        assert len(calls) == 1
+        assert calls[0][1]["model"] == blue_model.slug
+        if enabled:
+            assert calls[0][0] == "blue-in"
+
+    calls.clear()
+    native_response = await async_client.post(path, json=_payload("native"), headers=headers)
+    assert native_response.status_code == 200, native_response.text
+    assert len(calls) == 1
+    assert calls[0][1]["access_programs"] == {"cyber": "daybreak_blue"}
+    if enabled:
+        assert calls[0][0] == "blue-in"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_websocket_daybreak_withdrawn_model_catalog_reproduction(app_instance, monkeypatch, enabled):
+    async def forbid_upstream(*args, **kwargs):
+        pytest.fail("A catalog-rejected WebSocket request must never connect upstream")
+
+    async def seed_withdrawn_catalog():
+        async with SessionLocal() as session:
+            account = (await session.scalars(select(Account))).one()
+            account.security_work_authorized = True
+            await session.commit()
+            active_plans = {account.id: account.plan_type}
+        registry = get_model_registry()
+        ordinary = registry.get_models_with_fallback()["gpt-5.4"]
+        blue = replace(ordinary, slug="gpt-daybreak-blue-latest")
+        for models in ([ordinary, blue], [ordinary]):
+            await registry.update(
+                {"plus": models},
+                per_account_results={account.id: (account.plan_type, models)},
+                active_account_plans=active_plans,
+            )
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_try_open_websocket_connect_attempt", forbid_upstream)
+    with TestClient(app_instance, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        imported = client.post(
+            "/api/accounts/import",
+            files={"auth_json": ("auth.json", json.dumps(_make_auth_json("blue", "blue@example.com")))},
+        )
+        assert imported.status_code == 200, imported.text
+        settings = client.put("/api/settings", json={"apiKeyAuthEnabled": True, "stickyThreadsEnabled": False})
+        assert settings.status_code == 200, settings.text
+        key = client.post("/api/api-keys/", json={"name": "ws-repro", "automaticDaybreakRouting": enabled})
+        assert key.status_code == 200, key.text
+        assert client.portal is not None
+        client.portal.call(seed_withdrawn_catalog)
+        with client.websocket_connect(ROUTES[0], headers={"Authorization": "Bearer " + key.json()["key"]}) as ws:
+            ws.send_json({"type": "response.create", **_payload("legacy")})
+            event = ws.receive_json()
+            if enabled:
+                assert event["type"] == "codex_lb.warning", event
+                assert event["warning"]["code"] == "no_security_work_authorized_accounts", event
+                event = ws.receive_json()
+        assert event["type"] == "error", event
+        expected_code = "no_security_work_authorized_accounts" if enabled else "no_plan_support_for_model"
+        assert event["error"]["code"] == expected_code, event
+        if not enabled:
+            assert event["error"]["message"] == "No accounts with a plan supporting model 'gpt-daybreak-blue-latest'"
 
 
 @pytest.mark.parametrize("path", ROUTES)

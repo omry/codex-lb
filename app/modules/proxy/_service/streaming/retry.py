@@ -60,6 +60,7 @@ from app.modules.proxy._load_balancer.overload_backoff import (
     record_upstream_burst_rejection,
 )
 from app.modules.proxy._service.observability import (
+    _maybe_log_proxy_request_payload,
     _maybe_log_proxy_request_shape,
     _record_continuity_fail_closed,
     _record_upstream_transport_decision,
@@ -328,6 +329,40 @@ def _transient_retry_error_code(tex: BaseException) -> str:
 
 
 class _StreamingRetryMixin:
+    def stream_responses(
+        self,
+        payload: ResponsesRequest,
+        headers: Mapping[str, str],
+        *,
+        codex_session_affinity: bool = False,
+        propagate_http_errors: bool = False,
+        openai_cache_affinity: bool = False,
+        api_key: ApiKeyData | None = None,
+        api_key_reservation: ApiKeyUsageReservationData | None = None,
+        suppress_text_done_events: bool = False,
+        request_transport: str = _REQUEST_TRANSPORT_HTTP,
+        client_ip: str | None = None,
+        enforce_openai_sdk_contract: bool = True,
+        require_trusted_cyber: bool = False,
+    ) -> AsyncIterator[str]:
+        proxy = cast(_StreamingServiceProtocol, self)
+        _maybe_log_proxy_request_payload("stream", payload, headers)
+        filtered = _facade().filter_inbound_headers(headers)
+        return proxy._stream_with_retry(
+            payload,
+            filtered,
+            codex_session_affinity=codex_session_affinity,
+            propagate_http_errors=propagate_http_errors,
+            openai_cache_affinity=openai_cache_affinity,
+            api_key=api_key,
+            api_key_reservation=api_key_reservation,
+            suppress_text_done_events=suppress_text_done_events,
+            request_transport=request_transport,
+            client_ip=client_ip,
+            enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+            **({"require_trusted_cyber": True} if require_trusted_cyber else {}),
+        )
+
     async def _stream_with_retry(
         self,
         payload: ResponsesRequest,

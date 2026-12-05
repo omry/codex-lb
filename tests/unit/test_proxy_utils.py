@@ -14242,6 +14242,23 @@ async def test_stream_with_retry_honors_explicit_upstream_transport_override(mon
     assert captured["override"] == "http"
 
 
+def _assert_error_with_account_diagnostics(actual_line: str, original_line: str, account_id: str) -> None:
+    actual = parse_sse_data_json(actual_line)
+    original = parse_sse_data_json(original_line)
+    assert actual is not None and original is not None
+    actual_error = actual.get("error", actual)
+    original_error = original.get("error", original)
+    assert isinstance(actual_error, dict) and isinstance(original_error, dict)
+    message = actual_error["message"]
+    assert isinstance(message, str)
+    original_message = message.split("\n\n--- Upstream provider diagnostics ---\n", 1)[0]
+    _, encoded = message.split("\n\n--- CodexLB diagnostics (added by proxy) ---\n", 1)
+    assert original_message == original_error["message"]
+    assert json.loads(encoded.removesuffix("\n--- End CodexLB diagnostics ---"))["account_id"] == account_id
+    actual_error["message"] = original_message
+    assert actual == original
+
+
 @pytest.mark.asyncio
 async def test_service_stream_responses_preserves_raw_codex_error_after_created(monkeypatch):
     settings = _make_proxy_settings()
@@ -14299,7 +14316,7 @@ async def test_service_stream_responses_preserves_raw_codex_error_after_created(
 
     assert captured["enforce_openai_sdk_contract"] is False
     assert len(chunks) >= 2
-    assert chunks[1] == raw_error_line
+    _assert_error_with_account_diagnostics(chunks[1], raw_error_line, account.id)
     error_payload = parse_sse_data_json(chunks[1])
     assert error_payload is not None
     assert error_payload["type"] == "error"
@@ -14443,7 +14460,8 @@ async def test_service_stream_responses_records_typeless_raw_codex_error_first(m
         )
     ]
 
-    assert chunks == [raw_error_line]
+    assert len(chunks) == 1
+    _assert_error_with_account_diagnostics(chunks[0], raw_error_line, account.id)
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["status"] == "error"
     assert request_logs.calls[0]["error_code"] == "invalid_request_error"
@@ -14501,9 +14519,12 @@ async def test_stream_once_records_top_level_raw_codex_error_first(monkeypatch):
         ):
             chunks.append(chunk)
 
-    assert chunks == [raw_error_line]
+    assert len(chunks) == 1
+    _assert_error_with_account_diagnostics(chunks[0], raw_error_line, account.id)
     assert exc_info.value.code == "rate_limit_exceeded"
-    assert exc_info.value.error == {"message": "OpenCode stream failed"}
+    failure_payload = parse_sse_data_json(chunks[0])
+    assert failure_payload is not None
+    assert exc_info.value.error == {"message": failure_payload["message"]}
     assert settlement.status == "error"
     assert settlement.error == {"message": "OpenCode stream failed"}
     assert settlement.account_health_error is True
@@ -14856,10 +14877,11 @@ async def test_service_stream_responses_records_typeless_raw_codex_error_after_c
         )
     ]
 
-    assert chunks == [
-        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_typeless_raw_error"}}\n\n',
-        raw_error_line,
-    ]
+    assert len(chunks) == 2
+    assert chunks[0] == (
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_typeless_raw_error"}}\n\n'
+    )
+    _assert_error_with_account_diagnostics(chunks[1], raw_error_line, account.id)
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["status"] == "error"
     assert request_logs.calls[0]["error_code"] == "rate_limit_exceeded"
@@ -15048,7 +15070,7 @@ async def test_http_bridge_preserves_raw_error_event_when_sdk_contract_disabled(
     assert event_queue is not None
     forwarded = await asyncio.wait_for(event_queue.get(), timeout=1.0)
     assert forwarded is not None
-    assert parse_sse_data_json(forwarded) == raw_payload
+    _assert_error_with_account_diagnostics(forwarded, "data: " + json.dumps(raw_payload) + "\n\n", session.account.id)
     assert await asyncio.wait_for(event_queue.get(), timeout=1.0) is None
 
 
@@ -21667,8 +21689,12 @@ async def test_stream_responses_security_work_retry_exhaustion_logs_useragent(mo
     monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
     monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(side_effect=lambda account, **kwargs: account))
 
-    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
         del payload, headers, access_token, account_id, base_url, raise_for_status
+        kwargs["response_metadata"].record(
+            {"x-request-id": "req_denied_account", "date": "Sat, 05 Dec 2026 06:00:00 GMT"},
+            403,
+        )
         yield (
             "data: "
             + json.dumps(
@@ -21702,6 +21728,11 @@ async def test_stream_responses_security_work_retry_exhaustion_logs_useragent(mo
     event = json.loads(chunks[-1].split("data: ", 1)[1])
     assert event["type"] == "response.failed"
     assert event["response"]["error"]["code"] == "security_work_authorization_required"
+    assert event["response"]["error"]["message"].startswith(cyber_message)
+    assert '"account_id": "acc_regular_security_exhausted"' in event["response"]["error"]["message"]
+    assert '"request_id": "req_denied_account"' in event["response"]["error"]["message"]
+    assert event["response"]["error"]["message"].count("--- Upstream provider diagnostics ---") == 1
+    assert event["response"]["error"]["message"].count("--- CodexLB diagnostics (added by proxy) ---") == 1
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[-1]["account_id"] is None
     assert request_logs.calls[-1]["error_code"] == "security_work_authorization_required"
@@ -22758,7 +22789,10 @@ async def test_http_bridge_recovery_lane_does_not_retry_security_work_on_another
     assert original_failure_block is not None
     original_failure = json.loads(original_failure_block.split("data: ", 1)[1])
     assert original_failure["type"] == "response.failed"
-    assert original_failure["response"]["error"]["message"] == cyber_message
+    assert original_failure["response"]["error"]["message"].startswith(
+        cyber_message + "\n\n--- Upstream provider diagnostics ---\n"
+    )
+    assert '"account_id": "acc_bridge_security_recovery"' in original_failure["response"]["error"]["message"]
     assert await request_state.event_queue.get() is None
 
 
@@ -23083,7 +23117,10 @@ async def test_http_bridge_reports_missing_security_work_pool_before_original_wa
     assert missing_pool_warning["warning"]["code"] == "no_security_work_authorized_accounts"
     assert missing_pool_warning["warning"]["action"] == "forward_original_security_work_error"
     assert original_failure["type"] == "response.failed"
-    assert original_failure["response"]["error"]["message"] == cyber_message
+    assert original_failure["response"]["error"]["message"].startswith(
+        cyber_message + "\n\n--- Upstream provider diagnostics ---\n"
+    )
+    assert '"account_id": "acc_bridge_security_missing_pool"' in original_failure["response"]["error"]["message"]
     assert await request_state.event_queue.get() is None
 
 

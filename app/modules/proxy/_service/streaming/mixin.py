@@ -32,6 +32,7 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
+from app.core.clients.response_metadata import UpstreamResponseMetadata
 from app.core.clients.thread_cache_identity import ThreadCacheIdentity
 from app.core.clock import clock_for, scheduler_for
 from app.core.errors import (
@@ -289,7 +290,6 @@ from app.modules.proxy._service.streaming.protocol import _StreamingServiceProto
 from app.modules.proxy._service.streaming.retry import _StreamingRetryMixin
 from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
-    _REQUEST_TRANSPORT_HTTP,
     _REQUEST_TRANSPORT_WEBSOCKET,  # noqa: F401
     _WEBSOCKET_FULL_REPLAY_WAIT_MIN_ITEMS,  # noqa: F401
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
@@ -401,6 +401,7 @@ from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup as DurableBridgeLookup,
 )
+from app.modules.proxy.error_diagnostics import UpstreamErrorDiagnostics
 from app.modules.proxy.helpers import (
     _header_account_id,
     _normalize_error_code,
@@ -433,40 +434,6 @@ class _StreamingMixin(_StreamingRetryMixin):
     _resolve_upstream_route_for_account = _resolve_upstream_route_for_account_helper
     _select_account_with_budget_for_stream = _select_account_with_budget_for_stream_helper
 
-    def stream_responses(
-        self,
-        payload: ResponsesRequest,
-        headers: Mapping[str, str],
-        *,
-        codex_session_affinity: bool = False,
-        propagate_http_errors: bool = False,
-        openai_cache_affinity: bool = False,
-        api_key: ApiKeyData | None = None,
-        api_key_reservation: ApiKeyUsageReservationData | None = None,
-        suppress_text_done_events: bool = False,
-        request_transport: str = _REQUEST_TRANSPORT_HTTP,
-        client_ip: str | None = None,
-        enforce_openai_sdk_contract: bool = True,
-        require_trusted_cyber: bool = False,
-    ) -> AsyncIterator[str]:
-        proxy = cast(_StreamingServiceProtocol, self)
-        _maybe_log_proxy_request_payload("stream", payload, headers)
-        filtered = _facade().filter_inbound_headers(headers)
-        return proxy._stream_with_retry(
-            payload,
-            filtered,
-            codex_session_affinity=codex_session_affinity,
-            propagate_http_errors=propagate_http_errors,
-            openai_cache_affinity=openai_cache_affinity,
-            api_key=api_key,
-            api_key_reservation=api_key_reservation,
-            suppress_text_done_events=suppress_text_done_events,
-            request_transport=request_transport,
-            client_ip=client_ip,
-            enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-            **({"require_trusted_cyber": True} if require_trusted_cyber else {}),
-        )
-
     async def _stream_once(
         self,
         account: Account,
@@ -498,6 +465,15 @@ class _StreamingMixin(_StreamingRetryMixin):
         clock = clock_for(proxy)
         preserve_native_failure_lifecycle = not enforce_openai_sdk_contract and _is_native_codex_request(headers)
         account_id_value = account.id
+        response_metadata = UpstreamResponseMetadata()
+        diagnostics = UpstreamErrorDiagnostics.for_account(
+            account,
+            request_id,
+            api_key=api_key,
+            model=payload.model,
+            transport=request_transport,
+            provider=response_metadata,
+        )
         access_token = proxy._encryptor.decrypt(account.access_token_encrypted)
         account_id = _header_account_id(account.chatgpt_account_id)
         model = payload.model
@@ -573,6 +549,7 @@ class _StreamingMixin(_StreamingRetryMixin):
                 "route": route,
                 "allow_direct_egress": route is None,
                 "route_trace": route_trace,
+                "response_metadata": response_metadata,
                 "codex_installation_id": account.codex_installation_id,
                 "enforce_openai_sdk_contract": enforce_openai_sdk_contract,
                 "codex_lb_account_id": account.id,
@@ -711,6 +688,12 @@ class _StreamingMixin(_StreamingRetryMixin):
                 else:
                     error_code = code
                     error_message = raw_error_message
+                    if first_payload is not None:
+                        first_payload = diagnostics.payload(first_payload)
+                        first = format_sse_event(first_payload)
+                    if isinstance(upstream_error.get("message"), str):
+                        upstream_error = upstream_error.copy()
+                        upstream_error["message"] = diagnostics.message(upstream_error["message"])
                     if error_code == "stream_incomplete":
                         failure_metadata = _RequestLogFailureMetadata(
                             failure_phase="upstream", failure_detail="upstream_eof_before_terminal_event"
@@ -744,6 +727,10 @@ class _StreamingMixin(_StreamingRetryMixin):
                 settlement.error = {"message": error_message or "Upstream error"}
                 settlement.record_success = False
                 settlement.account_health_error = False
+                if first_payload is not None:
+                    first_payload = diagnostics.payload(first_payload)
+                    first = format_sse_event(first_payload)
+
             if event and event.type in ("response.completed", "response.incomplete"):
                 usage = event.response.usage if event.response else None
                 if event.response and event.response.id:
@@ -878,6 +865,9 @@ class _StreamingMixin(_StreamingRetryMixin):
                         else:
                             error_code = raw_error_code
                             error_message = raw_error_message
+                            if event_payload is not None:
+                                event_payload = diagnostics.payload(event_payload)
+                                line = format_sse_event(event_payload)
                             settlement.error = upstream_error
                             settlement.record_success = False
                             if error_code == "stream_incomplete":
@@ -904,6 +894,9 @@ class _StreamingMixin(_StreamingRetryMixin):
                     settlement.error = {"message": raw_error_message or "Upstream error"}
                     settlement.record_success = False
                     settlement.account_health_error = not saw_text_delta
+                    if event_payload is not None:
+                        event_payload = diagnostics.payload(event_payload)
+                        line = format_sse_event(event_payload)
                 if event_type in ("response.completed", "response.incomplete"):
                     response = event.response if event is not None else None
                     usage = response.usage if response else None
@@ -951,6 +944,8 @@ class _StreamingMixin(_StreamingRetryMixin):
                 status, error_code, error_message, failure_metadata = _mark_upstream_stream_incomplete(settlement)
         except ProxyResponseError as exc:
             response_create_lease.release()
+            if exc.response_metadata is not None:
+                diagnostics.provider = exc.response_metadata
             failure_metadata = _facade()._request_log_failure_metadata(exc)
             error = _parse_openai_error(exc.payload)
             rewritten_error = _facade()._rewrite_previous_response_stream_error(
@@ -986,6 +981,7 @@ class _StreamingMixin(_StreamingRetryMixin):
             error_message = error.message if error else None
             settlement.record_success = False
             settlement.account_health_error = _facade()._should_penalize_stream_error(error_code, error_message)
+            exc.payload = diagnostics.envelope(exc.payload)
             raise
         except UpstreamProxyRouteError as exc:
             route_fail_closed_reason = exc.reason

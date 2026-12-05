@@ -69,6 +69,7 @@ from app.modules.proxy.continuity import (
     resolve_required_account_id,
     without_http_bridge_session_affinity_headers,
 )
+from app.modules.proxy.error_diagnostics import UpstreamErrorDiagnostics
 from app.modules.proxy.helpers import (
     _header_account_id,
     _normalize_error_code,
@@ -1736,6 +1737,15 @@ class _CompactMixin:
                                 upstream_error_code=_proxy_response_error_code(exc),
                             )
                             raise compact_continuity_error from exc
+                        diagnostics = UpstreamErrorDiagnostics.for_account(
+                            account,
+                            request_id,
+                            api_key=api_key,
+                            model=payload.model,
+                            transport="http",
+                            provider=exc.response_metadata,
+                        )
+                        exc.payload = diagnostics.envelope(exc.payload)
                         if exc.status_code == 401:
                             if refresh_retry_used:
                                 try:

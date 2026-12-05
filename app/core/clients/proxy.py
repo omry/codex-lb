@@ -14,7 +14,7 @@ import socket
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import (
@@ -61,6 +61,7 @@ from app.core.clients.native_egress import (
     NativeSseOptions,
     discover_native_egress_client,
 )
+from app.core.clients.response_metadata import UpstreamResponseMetadata
 from app.core.clients.stream_errors import StreamEventTooLargeError, StreamIdleTimeoutError
 from app.core.clients.thread_cache_identity import (
     ThreadCacheIdentity,
@@ -602,6 +603,7 @@ class ProxyResponseError(Exception):
         retry_after_header: str | None = None,
         reservation_released: bool = False,
         local_pre_dispatch_refusal: bool = False,
+        response_metadata: UpstreamResponseMetadata | None = None,
     ) -> None:
         super().__init__(f"Proxy response error ({status_code})")
         self.status_code = status_code
@@ -624,6 +626,7 @@ class ProxyResponseError(Exception):
         # refusing instance may be another replica: an internal bridge forward
         # carries the provenance back so the origin reaches the same verdict.
         self.local_pre_dispatch_refusal = local_pre_dispatch_refusal
+        self.response_metadata = response_metadata
 
 
 def _safe_retry_after_header(headers: Mapping[str, object] | None) -> str | None:
@@ -2878,6 +2881,7 @@ async def _stream_responses_via_websocket(
     route: ResolvedUpstreamRoute | None = None,
     codex_client: CodexClient | None = None,
     route_trace: UpstreamProxyRouteTrace | None = None,
+    response_metadata: UpstreamResponseMetadata | None = None,
     allow_direct_egress: bool = True,
     enforce_openai_sdk_contract: bool = True,
 ) -> AsyncIterator[tuple[str, str | None]]:
@@ -2953,6 +2957,8 @@ async def _stream_responses_via_websocket(
                 if not hasattr(websocket_context, "__aenter__"):
                     websocket_context = None
         except Exception as exc:
+            if response_metadata is not None and isinstance(exc, CodexTransportError):
+                response_metadata.record(exc.handshake_headers or {}, exc.status_code, source="websocket_handshake")
             await _record_lifecycle_failure(exc)
             if owns_codex_client:
                 await active_codex_client.close()
@@ -2987,6 +2993,8 @@ async def _stream_responses_via_websocket(
                 hold_half_open_probe=True,
             )
         except Exception as exc:
+            if response_metadata is not None and isinstance(exc, aiohttp.WSServerHandshakeError):
+                response_metadata.record(exc.headers or {}, exc.status, source="websocket_handshake")
             error_code = process_network_error_code(
                 exc,
                 fallback="upstream_unavailable",
@@ -3001,6 +3009,12 @@ async def _stream_responses_via_websocket(
             raise
 
     try:
+        if response_metadata is not None:
+            observed = UpstreamResponseMetadata.from_websocket(websocket, websocket_context)
+            response_metadata.request_id = observed.request_id
+            response_metadata.timestamp = observed.timestamp
+            response_metadata.http_status = observed.http_status
+            response_metadata.source = observed.source
         send_json = getattr(websocket, "send_json", None)
         remaining_total_timeout = _remaining_total_timeout(
             effective_total_timeout,
@@ -3638,6 +3652,7 @@ async def stream_responses(
     route: ResolvedUpstreamRoute | None = None,
     codex_client: CodexClient | None = None,
     route_trace: UpstreamProxyRouteTrace | None = None,
+    response_metadata: UpstreamResponseMetadata | None = None,
     allow_direct_egress: bool = True,
     codex_installation_id: str | None = None,
     enforce_openai_sdk_contract: bool = True,
@@ -3665,6 +3680,7 @@ async def stream_responses(
                 route=route,
                 codex_client=codex_client,
                 route_trace=route_trace,
+                response_metadata=response_metadata,
                 allow_direct_egress=effective_allow_direct_egress,
                 codex_installation_id=codex_installation_id,
                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
@@ -3698,6 +3714,7 @@ async def _stream_responses_with_session(
     route: ResolvedUpstreamRoute | None = None,
     codex_client: CodexClient | None = None,
     route_trace: UpstreamProxyRouteTrace | None = None,
+    response_metadata: UpstreamResponseMetadata | None = None,
     allow_direct_egress: bool = True,
     codex_installation_id: str | None = None,
     enforce_openai_sdk_contract: bool = True,
@@ -3707,6 +3724,8 @@ async def _stream_responses_with_session(
     synthesize_routing_hint: bool = False,
     thread_cache_identity: ThreadCacheIdentity | None = None,
 ) -> AsyncGenerator[str, None]:
+    if response_metadata is not None:
+        response_metadata.reset()
     settings = with_dashboard_overrides(get_settings())
     headers = apply_codex_installation_headers(
         headers,
@@ -3888,6 +3907,8 @@ async def _stream_responses_with_session(
     ) -> AsyncGenerator[str, None]:
         nonlocal status_code, last_stream_activity_at, error_code, error_message, seen_terminal
 
+        if response_metadata is not None:
+            response_metadata.reset()
         if route is not None:
             owns_codex_client = codex_client is None
             active_codex_client = codex_client or CodexClient(
@@ -3920,6 +3941,8 @@ async def _stream_responses_with_session(
                 # raw-content adapter is only needed for Python transports.
                 resp = raw_resp if isinstance(raw_resp, NativeEgressResponse) else _CodexSSEResponse(raw_resp)
                 status_code = resp.status
+                if response_metadata is not None:
+                    response_metadata.record(_codex_response_headers(resp), resp.status)
                 last_stream_activity_at = time.monotonic()
                 # Error responses (429/403) carry the saturated-window
                 # snapshot — exactly when freshness matters most — so headers
@@ -4081,6 +4104,8 @@ async def _stream_responses_with_session(
             account_id=account_id,
         ) as resp:
             status_code = resp.status
+            if response_metadata is not None:
+                response_metadata.record(_codex_response_headers(resp), resp.status)
             last_stream_activity_at = time.monotonic()
             if not suppress_live_usage:
                 publish_live_usage(
@@ -4312,6 +4337,7 @@ async def _stream_responses_with_session(
                     route=route,
                     codex_client=codex_client,
                     route_trace=route_trace,
+                    response_metadata=response_metadata,
                     enforce_openai_sdk_contract=enforce_openai_sdk_contract,
                 ):
                     if status_code is None:
@@ -4825,7 +4851,11 @@ async def compact_responses(
             synthesize_routing_hint=synthesize_routing_hint,
             thread_cache_identity=thread_cache_identity,
         )
-        return await transport.execute()
+        try:
+            return await transport.execute()
+        except ProxyResponseError as exc:
+            exc.response_metadata = transport.response_metadata
+            raise
 
 
 @dataclass(slots=True)
@@ -4838,6 +4868,7 @@ class _CompactCommandTransport:
     route: ResolvedUpstreamRoute | None = None
     codex_client: CodexClient | None = None
     route_trace: UpstreamProxyRouteTrace | None = None
+    response_metadata: UpstreamResponseMetadata = field(default_factory=UpstreamResponseMetadata)
     chatgpt_account_id: str | None = None
     allow_direct_egress: bool = False
     synthesize_routing_hint: bool = False
@@ -5039,6 +5070,7 @@ class _CompactCommandTransport:
         try:
             async with _response_context() as resp:
                 status_code = resp.status
+                self.response_metadata.record(_codex_response_headers(resp), resp.status)
                 if resp.status >= 400:
                     if self.route is not None:
                         error_payload = await _codex_error_payload_from_response(resp)
