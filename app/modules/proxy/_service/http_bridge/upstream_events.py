@@ -4344,7 +4344,19 @@ class _HTTPBridgeUpstreamEventsMixin:
                 transport="http_bridge",
                 provider=diagnostic_provider,
             )
-            event_block = format_sse_event(diagnostics.payload(public_payload))
+            downstream_override = (
+                status_request_state.error_downstream_message_override if status_request_state is not None else None
+            )
+            if downstream_override is not None:
+                # Replacement failure evidence belongs to the replacement, not
+                # to the socket that triggered the retry. Keep lifecycle inputs raw.
+                response_payload = public_payload.get("response")
+                error_payload = response_payload.get("error") if isinstance(response_payload, dict) else None
+                if isinstance(error_payload, dict):
+                    error_payload["message"] = downstream_override
+                event_block = format_sse_event(public_payload)
+            else:
+                event_block = format_sse_event(diagnostics.payload(public_payload))
 
         matched_event_queue = (
             completed_event_queue

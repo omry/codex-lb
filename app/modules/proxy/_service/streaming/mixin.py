@@ -691,24 +691,29 @@ class _StreamingMixin(_StreamingRetryMixin):
                     if first_payload is not None:
                         first_payload = diagnostics.payload(first_payload)
                         first = format_sse_event(first_payload)
-                    if isinstance(upstream_error.get("message"), str):
-                        upstream_error = upstream_error.copy()
-                        upstream_error["message"] = diagnostics.message(upstream_error["message"])
+                    downstream_error = upstream_error.copy()
+                    if isinstance(upstream_message := upstream_error.get("message"), str):
+                        downstream_error["message"] = diagnostics.message(upstream_message)
                     if error_code == "stream_incomplete":
                         failure_metadata = _RequestLogFailureMetadata(
                             failure_phase="upstream", failure_detail="upstream_eof_before_terminal_event"
                         )
                     settlement.account_health_error = _facade()._should_penalize_stream_error(code, error_message)
                     if allow_retry and code == "stream_idle_timeout":
-                        raise _RetryableStreamError(code, upstream_error, exclude_account=True)
+                        raise _RetryableStreamError(
+                            code, upstream_error, exclude_account=True, downstream_error=downstream_error
+                        )
                     if allow_retry and _facade()._is_security_work_authorization_required_error(code, error_message):
                         error_code = _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE
                         raise _RetryableStreamError(
                             _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE,
                             upstream_error,
+                            downstream_error=downstream_error,
                         )
                     if allow_retry and _facade()._should_retry_stream_error(code, error_message):
-                        raise _RetryableStreamError(code, upstream_error, exclude_account=True)
+                        raise _RetryableStreamError(
+                            code, upstream_error, exclude_account=True, downstream_error=downstream_error
+                        )
                 terminal_stream_error = _TerminalStreamError(
                     error_code or code,
                     upstream_error,
@@ -730,7 +735,6 @@ class _StreamingMixin(_StreamingRetryMixin):
                 if first_payload is not None:
                     first_payload = diagnostics.payload(first_payload)
                     first = format_sse_event(first_payload)
-
             if event and event.type in ("response.completed", "response.incomplete"):
                 usage = event.response.usage if event.response else None
                 if event.response and event.response.id:
@@ -981,7 +985,7 @@ class _StreamingMixin(_StreamingRetryMixin):
             error_message = error.message if error else None
             settlement.record_success = False
             settlement.account_health_error = _facade()._should_penalize_stream_error(error_code, error_message)
-            exc.payload = diagnostics.envelope(exc.payload)
+            exc.downstream_payload = diagnostics.envelope(exc.payload)
             raise
         except UpstreamProxyRouteError as exc:
             route_fail_closed_reason = exc.reason

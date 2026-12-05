@@ -121,6 +121,27 @@ def test_response_metadata_does_not_leak_between_attempts():
     assert first.request_id is None and first.timestamp is None
 
 
+@pytest.mark.parametrize("header_container", ["websockets", "multidict"])
+def test_response_metadata_record_ignores_repeated_unrelated_headers(header_container):
+    if header_container == "websockets":
+        from websockets.datastructures import Headers
+
+        headers = Headers(PROVIDER_HEADERS)
+        headers["Set-Cookie"] = "session=first; Path=/"
+        headers["Set-Cookie"] = "session=second; Path=/"
+    else:
+        headers = CIMultiDict(PROVIDER_HEADERS)
+        headers.add("Set-Cookie", "session=first; Path=/")
+        headers.add("Set-Cookie", "session=second; Path=/")
+
+    metadata = UpstreamResponseMetadata.from_headers(headers, 403)
+
+    assert metadata.request_id == "req_from_provider"
+    assert metadata.timestamp == "2026-12-05T06:00:00Z"
+    assert metadata.http_status == 403
+    assert metadata.source == "http_response"
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.asyncio
 async def test_response_metadata_is_cleared_before_an_attempt_without_headers(monkeypatch, fallback):
@@ -183,6 +204,28 @@ def test_websocket_response_metadata_supports_transport_header_shapes(wrapper):
     assert metadata.source == "websocket_handshake"
 
 
+@pytest.mark.parametrize("wrapper", ["headers", "response_headers", "response"])
+def test_websocket_response_metadata_ignores_repeated_unrelated_headers(wrapper):
+    from websockets.datastructures import Headers
+
+    response_headers = Headers(PROVIDER_HEADERS)
+    response_headers["Set-Cookie"] = "session=first; Path=/"
+    response_headers["Set-Cookie"] = "session=second; Path=/"
+    if wrapper == "headers":
+        source = SimpleNamespace(headers=response_headers)
+    elif wrapper == "response_headers":
+        source = SimpleNamespace(response_headers=response_headers)
+    else:
+        source = SimpleNamespace(response=SimpleNamespace(headers=response_headers))
+
+    metadata = UpstreamResponseMetadata.from_websocket(source)
+
+    assert metadata.request_id == "req_from_provider"
+    assert metadata.timestamp == "2026-12-05T06:00:00Z"
+    assert metadata.http_status == 101
+    assert metadata.source == "websocket_handshake"
+
+
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.asyncio
 async def test_websocket_handshake_failure_retains_provider_headers(monkeypatch, native):
@@ -202,7 +245,10 @@ async def test_websocket_handshake_failure_retains_provider_headers(monkeypatch,
             )
 
     async def connect(*args, **kwargs):
-        raise InvalidStatus(Response(403, "Forbidden", Headers(PROVIDER_HEADERS), body=bytearray(body)))
+        headers = Headers(PROVIDER_HEADERS)
+        headers["Set-Cookie"] = "session=first; Path=/"
+        headers["Set-Cookie"] = "session=second; Path=/"
+        raise InvalidStatus(Response(403, "Forbidden", headers, body=bytearray(body)))
 
     monkeypatch.setattr(websocket_client, "discover_native_egress_client", lambda: NativeClient() if native else None)
     monkeypatch.setattr(websocket_client, "websocket_connect", connect)

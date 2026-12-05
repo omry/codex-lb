@@ -66,6 +66,7 @@ from app.modules.proxy.load_balancer import (
 )
 from app.modules.proxy.sticky_repository import StickySessionsRepository
 from app.modules.usage.repository import AdditionalUsageRepository
+from tests.error_diagnostics import assert_error_diagnostics
 
 pytestmark = pytest.mark.integration
 _TEST_SYNC_TIMEOUT_SECONDS = 5.0
@@ -13814,13 +13815,17 @@ async def test_v1_responses_http_bridge_surfaces_selected_replacement_failure(as
     )
 
     assert response.status_code == 503
-    assert response.json() == {
+    assert assert_error_diagnostics(response.json()) == {
         "error": {
             "message": "Selected replacement connection failed",
             "type": "server_error",
             "code": "replacement_unavailable",
         }
     }
+    _, encoded = response.json()["error"]["message"].split("--- Upstream provider diagnostics ---\n", 1)
+    provider = json.loads(encoded.split("\n--- End upstream provider diagnostics ---", 1)[0])
+    assert provider["account_email"] == second_account.email
+    assert provider["account_id"] == second_account.chatgpt_account_id
     assert len(connect_calls) == 2
 
 
@@ -18478,7 +18483,7 @@ async def test_backend_responses_http_bridge_fails_a_self_excluded_hard_owner_re
     ]
     assert [event["type"] for event in events] == ["error"]
     assert events[0]["error"]["code"] == "invalid_request_error"
-    assert events[0]["error"]["message"] == (
+    assert assert_error_diagnostics(events[0]["error"]["message"]) == (
         f"The '{model}' model is not supported when using Codex with a ChatGPT account."
     )
 

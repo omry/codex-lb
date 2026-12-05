@@ -15,7 +15,7 @@ Add a per-API-key automatic Daybreak routing toggle, disabled for existing and n
 
 ## Impact
 
-One Boolean column and migration, API-key lifecycle/UI, request intent parsing, Responses WebSocket and direct HTTP/compact preparation, replay validation, tests and docs. Based on v1.25.0-beta.9 to avoid unrelated upstream schema changes. Native selector delivery by the actual Codex/T3 client remains a separate acceptance check. Daybreak Red support is not inferred from the existing Blue eligibility toggle.
+One Boolean column and migration, API-key lifecycle/UI, request intent parsing, Responses WebSocket and direct HTTP/compact preparation, replay validation, tests and docs. Rebased onto the fork's current `main`, preserving the existing upstream APIs and using its current migration parent. Native selector delivery by the actual Codex/T3 client remains a separate acceptance check. Daybreak Red support is not inferred from the existing Blue eligibility toggle.
 
 ## HTTP transport decision
 

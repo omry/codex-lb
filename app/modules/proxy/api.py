@@ -841,7 +841,7 @@ async def _thread_goal_proxy(
             api_key=api_key,
         )
     except ProxyResponseError as exc:
-        return _logged_error_json_response(request, exc.status_code, exc.payload)
+        return _logged_error_json_response(request, exc.status_code, exc.downstream_payload)
     return JSONResponse(response)
 
 
@@ -1016,7 +1016,7 @@ async def _codex_control_proxy(
     except ProxyResponseError as exc:
         if adapter.privacy_policy is CodexControlRequestPrivacyPolicy.PRIVATE_REALTIME:
             return _realtime_call_error_response(request, status_code=exc.status_code)
-        return _logged_error_json_response(request, exc.status_code, exc.payload)
+        return _logged_error_json_response(request, exc.status_code, exc.downstream_payload)
     except Exception:
         if adapter.privacy_policy is not CodexControlRequestPrivacyPolicy.PRIVATE_REALTIME:
             raise
@@ -1212,7 +1212,7 @@ async def responses(
             )
         )
     except ProxyResponseError as exc:
-        return _logged_error_json_response(request, exc.status_code, exc.payload)
+        return _logged_error_json_response(request, exc.status_code, exc.downstream_payload)
     source = source_selection[0] if source_selection is not None else None
     if source_selection is not None:
         responses_payload.model = source_selection[1]
@@ -1423,7 +1423,7 @@ async def v1_responses(
             )
         )
     except ProxyResponseError as exc:
-        return _logged_error_json_response(request, exc.status_code, exc.payload)
+        return _logged_error_json_response(request, exc.status_code, exc.downstream_payload)
     source = source_selection[0] if source_selection is not None else None
     if source_selection is not None:
         responses_payload.model = source_selection[1]
@@ -1529,7 +1529,7 @@ async def internal_bridge_responses(
                 api_key=api_key,
             )
         except ProxyResponseError as exc:
-            return _logged_error_json_response(request, exc.status_code, exc.payload)
+            return _logged_error_json_response(request, exc.status_code, exc.downstream_payload)
     skip_limit_enforcement = api_key is None or forwarded_request_context.context.reservation is not None
     forwarded_headers = _strip_internal_bridge_headers(request.headers)
     if forwarded_request_context.context.original_request_unanchored:
@@ -1607,7 +1607,9 @@ async def _proxy_realtime_live_websocket_route(
         )
     except ProxyResponseError as exc:
         if websocket.application_state == WebSocketState.CONNECTING:
-            await websocket.send_denial_response(JSONResponse(status_code=exc.status_code, content=exc.payload))
+            await websocket.send_denial_response(
+                JSONResponse(status_code=exc.status_code, content=exc.downstream_payload)
+            )
         elif websocket.application_state == WebSocketState.CONNECTED:
             await websocket.close(code=1011)
     except Exception:
@@ -2619,7 +2621,7 @@ async def backend_files_create(
             error.model_dump(mode="json", exclude_none=True),
         )
     except ProxyResponseError as exc:
-        error = _parse_error_envelope(exc.payload)
+        error = _parse_error_envelope(exc.downstream_payload)
         return _logged_error_json_response(
             request,
             exc.status_code,
@@ -2666,7 +2668,7 @@ async def backend_files_finalize(
             error.model_dump(mode="json", exclude_none=True),
         )
     except ProxyResponseError as exc:
-        error = _parse_error_envelope(exc.payload)
+        error = _parse_error_envelope(exc.downstream_payload)
         return _logged_error_json_response(
             request,
             exc.status_code,
@@ -3245,7 +3247,7 @@ async def _prime_upstream_stream(
         return None, _logged_error_json_response(
             request,
             exc.status_code,
-            exc.payload,
+            exc.downstream_payload,
             headers=dict(rate_limit_headers),
         )
 
@@ -3499,7 +3501,7 @@ async def _proxy_images_generation_request(
         return _logged_error_json_response(
             request,
             exc.status_code,
-            exc.payload,
+            exc.downstream_payload,
             headers=rate_limit_headers,
         )
 
@@ -3797,7 +3799,7 @@ async def _proxy_images_edit_request(
         return _logged_error_json_response(
             request,
             exc.status_code,
-            exc.payload,
+            exc.downstream_payload,
             headers=rate_limit_headers,
         )
 
@@ -4647,7 +4649,9 @@ async def v1_chat_completions(
         except StopAsyncIteration:
             first = None
         except ProxyResponseError as exc:
-            return _logged_error_json_response(request, exc.status_code, exc.payload, headers=rate_limit_headers)
+            return _logged_error_json_response(
+                request, exc.status_code, exc.downstream_payload, headers=rate_limit_headers
+            )
 
         result = await collect_chat_completion(
             _prepend_first(first, stream),
@@ -6498,7 +6502,7 @@ async def _stream_responses(
                     # Fallback settlement already transferred cleanup. A 502
                     # would look like a definitive rejection and let origin
                     # replay a compact that already ran.
-                    envelope = _parse_error_envelope(exc.payload)
+                    envelope = _parse_error_envelope(exc.downstream_payload)
                     error = envelope.error
                     stream = _synthetic_compaction_failure_stream(
                         response_id=get_request_id() or "unknown",
@@ -6931,7 +6935,7 @@ async def _collect_responses(
             owner_forward_rejected_event=responses_owner_forward_rejected_event,
         ):
             await reservation_cleanup.release(action="responses collection error")
-        error = _parse_error_envelope(exc.payload)
+        error = _parse_error_envelope(exc.downstream_payload)
         status_code, error = _mask_previous_response_not_found_error(
             error,
             default_status=exc.status_code,
@@ -7128,7 +7132,7 @@ async def _compact_responses(
             headers=rate_limit_headers,
         )
     except ProxyResponseError as exc:
-        error = _parse_error_envelope(exc.payload)
+        error = _parse_error_envelope(exc.downstream_payload)
         status_code, error = _mask_previous_response_not_found_error(error, default_status=exc.status_code)
         return _logged_error_json_response(
             request,
@@ -7356,7 +7360,7 @@ async def _transcribe_request(
             )
         raise
     except ProxyResponseError as exc:
-        error = _parse_error_envelope(exc.payload)
+        error = _parse_error_envelope(exc.downstream_payload)
         return _logged_error_json_response(
             request,
             exc.status_code,
@@ -8276,7 +8280,9 @@ async def _stream_response_error_events(
         async for line in stream:
             yield line
     except ProxyResponseError as exc:
-        error_code = exc.payload.get("error", {}).get("code") if isinstance(exc.payload, dict) else None
+        error_code = (
+            exc.downstream_payload.get("error", {}).get("code") if isinstance(exc.downstream_payload, dict) else None
+        )
         # A refusal the proxy raised before any upstream frame was sent shares
         # its public code with the upstream transport failures below, but it is
         # not one: it keeps the terminal event so a native Codex client is not
@@ -8296,11 +8302,11 @@ async def _stream_response_error_events(
         ):
             raise
         response_id = None
-        if isinstance(exc.payload, dict):
-            response_id = _response_id_from_event_payload(cast(dict[str, JsonValue], exc.payload))
+        if isinstance(exc.downstream_payload, dict):
+            response_id = _response_id_from_event_payload(cast(dict[str, JsonValue], exc.downstream_payload))
         if response_id is None:
             response_id = f"resp_{uuid4().hex}"
-        envelope = _parse_error_envelope(exc.payload)
+        envelope = _parse_error_envelope(exc.downstream_payload)
         _, envelope = _mask_previous_response_not_found_error(
             envelope,
             default_status=exc.status_code,
@@ -8341,7 +8347,7 @@ def _stream_startup_error_response(
     headers: Mapping[str, str],
 ) -> JSONResponse:
     if isinstance(error, ProxyResponseError):
-        envelope = _parse_error_envelope(error.payload)
+        envelope = _parse_error_envelope(error.downstream_payload)
         status_code, envelope = _mask_previous_response_not_found_error(
             envelope,
             default_status=error.status_code,
@@ -8593,7 +8599,7 @@ async def _required_capability_http_transport_denial(
             reject_duplicate_native_selectors(await request.body())
         program = request_cyber_access_program(native_payload, api_key=api_key, effective_model=effective_model)
     except ProxyResponseError as exc:
-        return _logged_error_json_response(request, exc.status_code, exc.payload)
+        return _logged_error_json_response(request, exc.status_code, exc.downstream_payload)
     custom_intent = _required_capability_values(request.headers) or _required_capability_metadata_values(payload)
     if not custom_intent and context is not None:
         if api_key is not None and api_key.automatic_daybreak_routing and native_payload is not None:
@@ -8616,7 +8622,7 @@ async def _required_capability_http_transport_denial(
                     ),
                 )
             except ProxyResponseError as exc:
-                return _logged_error_json_response(request, exc.status_code, exc.payload)
+                return _logged_error_json_response(request, exc.status_code, exc.downstream_payload)
         return None
     if not custom_intent and program != "daybreak_blue":
         return None

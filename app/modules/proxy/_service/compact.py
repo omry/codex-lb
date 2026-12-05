@@ -1745,7 +1745,7 @@ class _CompactMixin:
                             transport="http",
                             provider=exc.response_metadata,
                         )
-                        exc.payload = diagnostics.envelope(exc.payload)
+                        exc.downstream_payload = diagnostics.envelope(exc.payload)
                         if exc.status_code == 401:
                             if refresh_retry_used:
                                 try:

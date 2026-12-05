@@ -1107,6 +1107,15 @@ async def _process_and_forward_upstream_websocket_text(
     suppress_downstream_event = upstream_control.suppress_downstream_event
     downstream_texts = upstream_control.downstream_texts
     if diagnostics is not None:
+        if (
+            diagnostic_request_state is not None
+            and diagnostic_request_state.precreated_replay_reason == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            and diagnostic_request_state.precreated_replay_account_id == account.id
+            and diagnostic_request_state.error_message_override is not None
+        ):
+            diagnostic_request_state.error_message_override = diagnostics.message(
+                diagnostic_request_state.error_message_override
+            )
         downstream_payload = cast(dict[str, JsonValue], json.loads(downstream_text))
         downstream_text = json.dumps(diagnostics.payload(downstream_payload), separators=(",", ":"))
         if downstream_texts is not None:
@@ -6864,6 +6873,7 @@ class _WebSocketMixin:
         if replay_fallback is not None:
             status_code, payload, error_code, error_message, rejected_account_id = replay_fallback
             account_id = rejected_account_id
+            diagnostics = None
         status_code, payload, error_code, error_message = _sanitize_websocket_connect_failure(
             request_state=request_state,
             status_code=status_code,

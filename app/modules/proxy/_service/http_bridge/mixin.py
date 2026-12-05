@@ -1676,7 +1676,7 @@ class _HTTPBridgeMixin(
                 transport="http_bridge",
                 provider=exc.response_metadata,
             )
-            exc.payload = diagnostics.envelope(exc.payload)
+            exc.downstream_payload = diagnostics.envelope(exc.payload)
 
         settings = await _service_get_settings_cache().get()
         excluded_account_ids = set(exclude_account_ids or ())
@@ -2101,7 +2101,17 @@ class _HTTPBridgeMixin(
                     timeout_seconds=self._remaining_budget_seconds(deadline),
                     request_state=request_state,
                 )
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, ProxyResponseError):
+                    diagnostics = UpstreamErrorDiagnostics.for_account(
+                        selected_account,
+                        request_state.request_log_id or request_state.request_id,
+                        api_key=request_state.api_key or session.api_key,
+                        model=request_state.model,
+                        transport="http_bridge",
+                        provider=exc.response_metadata,
+                    )
+                    exc.downstream_payload = diagnostics.envelope(exc.payload)
                 session.closed = True
                 raise
 

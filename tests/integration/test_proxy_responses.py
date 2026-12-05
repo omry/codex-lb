@@ -34,6 +34,7 @@ from app.modules.proxy.downstream_delivery import (
 )
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.repository import AdditionalUsageRepository
+from tests.error_diagnostics import assert_error_diagnostics
 
 pytestmark = pytest.mark.integration
 
@@ -3878,7 +3879,7 @@ async def test_v1_responses_non_streaming_preserves_sse_error_payload(async_clie
     body = resp.json()
     assert body["error"]["code"] == "no_accounts"
     assert body["error"]["type"] == "server_error"
-    assert body["error"]["message"] == "No active accounts available"
+    assert assert_error_diagnostics(body["error"]["message"]) == "No active accounts available"
 
 
 @pytest.mark.asyncio

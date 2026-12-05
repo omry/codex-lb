@@ -15,6 +15,7 @@ from app.core.errors import openai_error
 from app.core.openai.models import OpenAIError, OpenAIEvent
 from app.core.utils.sse import parse_sse_data_json
 from app.modules.proxy import service as proxy_service
+from tests.error_diagnostics import assert_error_diagnostics
 from tests.integration.test_native_daybreak_http import ROUTES, _setup
 from tests.integration.test_proxy_affinity_websocket_observation import SyntheticUpstream, seed_account
 
@@ -25,6 +26,100 @@ CYBER_MESSAGE = (
     "If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak "
     "access via https://platform.openai.com/settings/organization/status-and-access before retrying."
 )
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.asyncio
+async def test_diagnostics_preserve_exact_model_rejection_retry(async_client, monkeypatch, streaming):
+    headers = await _setup(async_client, allow_second_blue=True)
+    calls = []
+
+    async def fresh(self, account, *args, **kwargs):
+        return account
+
+    async def stream(payload, headers, access_token, account_id, **kwargs):
+        calls.append(account_id)
+        if len(calls) == 1:
+            raise ProxyResponseError(
+                400,
+                openai_error(
+                    "invalid_request_error",
+                    f"The '{payload.model}' model is not supported when using Codex with a ChatGPT account.",
+                    "invalid_request_error",
+                ),
+            )
+        for kind in ("response.created", "response.completed"):
+            yield "data: " + json.dumps({"type": kind, "response": {"id": "resp_retry", "output": []}}) + "\n\n"
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_ensure_fresh_with_budget", fresh)
+    monkeypatch.setattr(proxy_service, "core_stream_responses", stream)
+    response = await async_client.post(
+        ROUTES[0],
+        headers=headers,
+        json={"model": "gpt-daybreak-blue-latest", "instructions": "", "input": "test", "stream": streaming},
+    )
+    assert response.status_code == 200, response.text
+    if streaming:
+        assert "response.completed" in response.text, response.text
+    else:
+        assert response.json()["id"] == "resp_retry"
+    assert len(calls) == 2 and calls[0] != calls[1]
+
+
+@pytest.mark.parametrize("in_band", [False, True])
+@pytest.mark.asyncio
+async def test_diagnostic_key_name_does_not_change_error_classification(async_client, monkeypatch, in_band):
+    headers = await _setup(async_client)
+    key_id = (await async_client.get("/api/api-keys/")).json()[0]["id"]
+    key_name = "selected model is at capacity"
+    updated = await async_client.patch(f"/api/api-keys/{key_id}", json={"name": key_name})
+    assert updated.status_code == 200
+    health_messages = []
+
+    async def fresh(self, account, *args, **kwargs):
+        return account
+
+    async def health(self, account, error, code, **kwargs):
+        health_messages.append(error["message"])
+
+    async def stream(*args, **kwargs):
+        if not in_band:
+            raise ProxyResponseError(400, openai_error("invalid_request_error", "Provider rejection"))
+        yield (
+            "data: "
+            + json.dumps(
+                {
+                    "type": "response.failed",
+                    "response": {
+                        "id": "resp_quota",
+                        "status": "failed",
+                        **openai_error("usage_limit_reached", "Provider rejection"),
+                    },
+                }
+            )
+            + "\n\n"
+        )
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_ensure_fresh_with_budget", fresh)
+    monkeypatch.setattr(proxy_service.ProxyService, "_handle_stream_error", health)
+    monkeypatch.setattr(proxy_service, "core_stream_responses", stream)
+    response = await async_client.post(
+        ROUTES[0],
+        headers=headers,
+        json={"model": "gpt-daybreak-blue-latest", "input": "test", "stream": True},
+    )
+    if in_band:
+        events = [parse_sse_data_json(block) for block in response.text.split("\n\n") if block.strip()]
+        failure = next(event for event in events if event and event.get("type") == "response.failed")
+        parsed = OpenAIEvent.model_validate(failure)
+        assert parsed.response is not None and parsed.response.error is not None
+        error = parsed.response.error.model_dump()
+    else:
+        assert response.status_code == 400
+        error = response.json()["error"]
+    assert key_name in error["message"]
+    assert assert_error_diagnostics(error)["message"] == "Provider rejection"
+    assert health_messages and all(message == "Provider rejection" for message in health_messages)
 
 
 def _assert_diagnostics(
@@ -269,3 +364,99 @@ def test_socket_error_identifies_selected_account(app_instance, monkeypatch, bri
             )
     finally:
         get_settings.cache_clear()
+
+
+def test_websocket_model_rejection_keeps_diagnostics_when_no_replacement(app_instance, monkeypatch):
+    from app.modules.proxy import api as proxy_api
+    from tests.integration.test_proxy_websocket_responses import (
+        _FakeUpstreamMessage,
+        _SequencedUpstreamWebSocket,
+        _websocket_settings,
+    )
+    from tests.unit.test_proxy_utils import _make_account
+
+    original = "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account."
+    account = _make_account("model-rejected-account")
+
+    class ModelRejectedUpstream(_SequencedUpstreamWebSocket):
+        def response_header(self, name):
+            return {"x-request-id": "req_original_model_rejection", "date": "Sat, 05 Dec 2026 06:00:00 GMT"}.get(
+                name.lower()
+            )
+
+    upstream = ModelRejectedUpstream(
+        [],
+        deferred_message_batches=[
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "error",
+                            "status": 400,
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "invalid_request_error",
+                                "message": original,
+                            },
+                        }
+                    ),
+                ),
+            ]
+        ],
+    )
+    selected = []
+
+    class SettingsCache:
+        async def get(self):
+            return _websocket_settings(
+                proxy_request_budget_seconds=5.0, proxy_downstream_websocket_idle_timeout_seconds=5.0
+            )
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_key(_authorization, *, request=None):
+        return None
+
+    async def select(self, *args, **kwargs):
+        selected.append(set(kwargs["exclude_account_ids"]))
+        return proxy_service.AccountSelection(
+            account=account if account.id not in kwargs["exclude_account_ids"] else None, error_message="No accounts"
+        )
+
+    async def open_upstream(self, selected_account, headers, **kwargs):
+        return upstream
+
+    async def fresh(self, selected_account, **kwargs):
+        return selected_account
+
+    async def write_log(self, **kwargs):
+        return None
+
+    monkeypatch.setattr(proxy_api, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api, "validate_proxy_api_key_authorization", allow_key)
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: SettingsCache())
+    monkeypatch.setattr(proxy_service.ProxyService, "_select_account_with_budget_compatible", select)
+    monkeypatch.setattr(proxy_service.ProxyService, "_open_upstream_websocket_with_budget", open_upstream)
+    monkeypatch.setattr(proxy_service.ProxyService, "_ensure_fresh_with_budget", fresh)
+    monkeypatch.setattr(proxy_service.ProxyService, "_write_request_log", write_log)
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_json({"type": "response.create", "model": "gpt-5.6-sol", "input": "test"})
+            event = websocket.receive_json()
+    assert event["type"] == "error"
+    assert event["status"] == 400
+    message = event["error"]["message"]
+    assert message.startswith(original + "\n\n--- Upstream provider diagnostics ---\n")
+    assert message.count("--- Upstream provider diagnostics ---") == 1
+    provider = json.loads(
+        message.split("--- Upstream provider diagnostics ---\n", 1)[1].split(
+            "\n--- End upstream provider diagnostics ---", 1
+        )[0]
+    )
+    assert provider["request_id"] == "req_original_model_rejection"
+    assert provider["account_id"] == account.chatgpt_account_id
+    assert provider["account_email"] == account.email
+    assert selected[0] == set()
+    assert selected[-1] == {account.id}

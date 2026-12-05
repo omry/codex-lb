@@ -4151,6 +4151,9 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_state.error_type_override,
                 request_state.error_param_override,
             ) = _http_bridge_precreated_retry_failure_error(exc)
+            request_state.error_downstream_message_override = (
+                exc.downstream_payload["error"].get("message") if isinstance(exc, ProxyResponseError) else None
+            )
             if isinstance(exc, ProxyResponseError):
                 logger.info(
                     "HTTP bridge pre-created retry failed with terminal proxy error code=%s message=%s",
@@ -4259,6 +4262,9 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_state.error_type_override,
                 request_state.error_param_override,
             ) = _http_bridge_precreated_retry_failure_error(exc)
+            request_state.error_downstream_message_override = (
+                exc.downstream_payload["error"].get("message") if isinstance(exc, ProxyResponseError) else None
+            )
             if isinstance(exc, ProxyResponseError):
                 logger.info(
                     "HTTP bridge pre-created auth retry failed with terminal proxy error code=%s message=%s",

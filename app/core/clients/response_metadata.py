@@ -8,6 +8,28 @@ from email.utils import parsedate_to_datetime
 from typing import Literal
 
 
+def _header_value(headers: Mapping[str, object], name: str) -> object | None:
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all(name)
+        return values[-1] if values else None
+
+    getall = getattr(headers, "getall", None)
+    if callable(getall):
+        values = getall(name, [])
+        return values[-1] if values else None
+
+    value: object | None = None
+    for key in headers:
+        if not isinstance(key, str) or key.lower() != name:
+            continue
+        try:
+            value = headers[key]
+        except LookupError:
+            continue
+    return value
+
+
 @dataclass(slots=True)
 class UpstreamResponseMetadata:
     """Allowlisted response evidence owned by one upstream dispatch."""
@@ -30,11 +52,10 @@ class UpstreamResponseMetadata:
         *,
         source: Literal["http_response", "websocket_handshake"] = "http_response",
     ) -> None:
-        values = {key.lower(): value for key, value in headers.items()}
-        request_id = values.get("x-request-id")
+        request_id = _header_value(headers, "x-request-id")
         self.request_id = request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
         self.timestamp = None
-        date = values.get("date")
+        date = _header_value(headers, "date")
         if isinstance(date, str):
             try:
                 parsed = parsedate_to_datetime(date)
@@ -63,7 +84,10 @@ class UpstreamResponseMetadata:
         headers: dict[str, str] = {}
         if callable(reader) and not inspect.iscoroutinefunction(reader):
             for name in ("x-request-id", "date"):
-                value = reader(name)
+                try:
+                    value = reader(name)
+                except LookupError:
+                    continue
                 if isinstance(value, str):
                     headers[name] = value
         else:
@@ -78,11 +102,8 @@ class UpstreamResponseMetadata:
                     if values is None:
                         values = getattr(response, "response_headers", None)
                     if isinstance(values, Mapping):
-                        for name, value in values.items():
-                            if (
-                                isinstance(name, str)
-                                and isinstance(value, str)
-                                and name.lower() in {"x-request-id", "date"}
-                            ):
-                                headers[name.lower()] = value
+                        for name in ("x-request-id", "date"):
+                            value = _header_value(values, name)
+                            if isinstance(value, str):
+                                headers[name] = value
         return cls.from_headers(headers, 101, source="websocket_handshake")

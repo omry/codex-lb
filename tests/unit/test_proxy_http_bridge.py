@@ -85,6 +85,7 @@ from app.modules.proxy.http_bridge_event_batcher import (
 )
 from app.modules.proxy.http_bridge_forwarding import OwnerForwardRelayFailure
 from app.modules.proxy.load_balancer import CONTINUITY_OWNER_UNAVAILABLE, CatalogOmissionQuotaAdmission
+from tests.error_diagnostics import assert_error_diagnostics
 from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
 from tests.unit.hypothesis_strategies import json_values as hypothesis_json_values
 
@@ -957,6 +958,7 @@ def _make_bridge_session(
             SimpleNamespace(
                 id="acc-bridge",
                 chatgpt_account_id="workspace-bridge",
+                email="bridge@example.invalid",
                 status=AccountStatus.ACTIVE,
                 plan_type="plus",
             ),
@@ -8405,7 +8407,15 @@ async def test_http_bridge_stream_masks_single_top_level_previous_response_error
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.1",
-        account=cast(Any, SimpleNamespace(id="acc-single-prev", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-single-prev",
+                chatgpt_account_id=None,
+                email="single-prev@example.invalid",
+                status=AccountStatus.ACTIVE,
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque(),
@@ -11717,8 +11727,26 @@ async def test_create_http_bridge_session_defers_confirmed_proxy_backoff_until_r
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    account_a = cast(Any, SimpleNamespace(id="acc-proxy-a", status=AccountStatus.ACTIVE, plan_type="plus"))
-    account_b = cast(Any, SimpleNamespace(id="acc-proxy-b", status=AccountStatus.ACTIVE, plan_type="plus"))
+    account_a = cast(
+        Any,
+        SimpleNamespace(
+            id="acc-proxy-a",
+            chatgpt_account_id=None,
+            email="acc-proxy-a@example.invalid",
+            status=AccountStatus.ACTIVE,
+            plan_type="plus",
+        ),
+    )
+    account_b = cast(
+        Any,
+        SimpleNamespace(
+            id="acc-proxy-b",
+            chatgpt_account_id=None,
+            email="acc-proxy-b@example.invalid",
+            status=AccountStatus.ACTIVE,
+            plan_type="plus",
+        ),
+    )
     lease_a = proxy_service.AccountLease("lease-bridge-a", account_a.id, "stream", time.monotonic())
     lease_b = proxy_service.AccountLease("lease-bridge-b", account_b.id, "stream", time.monotonic())
     selections: list[set[str]] = []
@@ -11808,7 +11836,16 @@ async def test_create_http_bridge_session_confirmed_proxy_failure_keeps_hard_own
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    account = cast(Any, SimpleNamespace(id="acc-proxy-owner", status=AccountStatus.ACTIVE, plan_type="plus"))
+    account = cast(
+        Any,
+        SimpleNamespace(
+            id="acc-proxy-owner",
+            chatgpt_account_id=None,
+            email="acc-proxy-owner@example.invalid",
+            status=AccountStatus.ACTIVE,
+            plan_type="plus",
+        ),
+    )
     lease = proxy_service.AccountLease("lease-bridge-owner", account.id, "stream", time.monotonic())
     select_account = AsyncMock(
         return_value=proxy_service.AccountSelection(account=account, error_message=None, lease=lease)
@@ -11854,7 +11891,16 @@ async def test_create_http_bridge_session_preserves_proxy_failure_when_no_replac
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    account = cast(Any, SimpleNamespace(id="acc-proxy-only", status=AccountStatus.ACTIVE, plan_type="plus"))
+    account = cast(
+        Any,
+        SimpleNamespace(
+            id="acc-proxy-only",
+            chatgpt_account_id=None,
+            email="acc-proxy-only@example.invalid",
+            status=AccountStatus.ACTIVE,
+            plan_type="plus",
+        ),
+    )
     lease = proxy_service.AccountLease("lease-bridge-only", account.id, "stream", time.monotonic())
     selections: list[set[str]] = []
     original_error = _pre_dispatch_proxy_error("original bridge proxy failure")
@@ -11902,7 +11948,16 @@ async def test_create_http_bridge_session_idle_close_error_is_not_treated_as_dea
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    account = cast(Any, SimpleNamespace(id="acc-proxy-idle", status=AccountStatus.ACTIVE, plan_type="plus"))
+    account = cast(
+        Any,
+        SimpleNamespace(
+            id="acc-proxy-idle",
+            chatgpt_account_id=None,
+            email="acc-proxy-idle@example.invalid",
+            status=AccountStatus.ACTIVE,
+            plan_type="plus",
+        ),
+    )
     lease = proxy_service.AccountLease("lease-bridge-idle", account.id, "stream", time.monotonic())
     record_error_backoff = AsyncMock()
     idle_error = ProxyResponseError(
@@ -24587,7 +24642,12 @@ async def test_process_http_bridge_upstream_text_masks_single_previous_response_
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.4",
-        account=cast(Any, SimpleNamespace(id="acc-1", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-1", chatgpt_account_id=None, email="acc-1@example.invalid", status=AccountStatus.ACTIVE
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state]),
@@ -24630,7 +24690,7 @@ async def test_process_http_bridge_upstream_text_masks_single_previous_response_
 
     assert payload["type"] == "response.failed"
     assert error["code"] == "stream_incomplete"
-    assert error["message"] == "Upstream websocket closed before response.completed"
+    assert assert_error_diagnostics(error["message"]) == "Upstream websocket closed before response.completed"
     assert "previous_response_not_found" not in json.dumps(payload)
     assert request_state.error_http_status_override == 502
     assert request_state.previous_response_not_found_rewritten is True
@@ -24663,7 +24723,12 @@ async def test_process_http_bridge_upstream_text_masks_previous_response_not_fou
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.4",
-        account=cast(Any, SimpleNamespace(id="acc-1", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-1", chatgpt_account_id=None, email="acc-1@example.invalid", status=AccountStatus.ACTIVE
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state]),
@@ -24708,7 +24773,7 @@ async def test_process_http_bridge_upstream_text_masks_previous_response_not_fou
 
     assert payload["type"] == "response.failed"
     assert error["code"] == "stream_incomplete"
-    assert error["message"] == "Upstream websocket closed before response.completed"
+    assert assert_error_diagnostics(error["message"]) == "Upstream websocket closed before response.completed"
     payload_text = json.dumps(payload)
     assert "previous_response_not_found" not in payload_text
     assert "resp_03ac4d75eac7c5d1016a0a619e8a688191b5267ba7ffac3111" not in payload_text
@@ -24814,7 +24879,15 @@ async def test_process_http_bridge_upstream_text_masks_failed_replay_usage_limit
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.5",
-        account=cast(Any, SimpleNamespace(id="acc-limited", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-limited",
+                chatgpt_account_id=None,
+                email="acc-limited@example.invalid",
+                status=AccountStatus.ACTIVE,
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state]),
@@ -24827,7 +24900,15 @@ async def test_process_http_bridge_upstream_text_masks_failed_replay_usage_limit
     handle_stream_error = AsyncMock()
 
     async def failed_replay(target_session: proxy_service._HTTPBridgeSession) -> bool:
-        target_session.account = cast(Any, SimpleNamespace(id="acc-replacement", status=AccountStatus.ACTIVE))
+        target_session.account = cast(
+            Any,
+            SimpleNamespace(
+                id="acc-replacement",
+                chatgpt_account_id=None,
+                email="acc-replacement@example.invalid",
+                status=AccountStatus.ACTIVE,
+            ),
+        )
         return False
 
     monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
@@ -24901,7 +24982,15 @@ async def test_process_http_bridge_upstream_text_preserves_raw_error_but_finaliz
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.5",
-        account=cast(Any, SimpleNamespace(id="acc-raw-error", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-raw-error",
+                chatgpt_account_id=None,
+                email="acc-raw-error@example.invalid",
+                status=AccountStatus.ACTIVE,
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state]),
@@ -24928,7 +25017,12 @@ async def test_process_http_bridge_upstream_text_preserves_raw_error_but_finaliz
 
     event_queue = request_state.event_queue
     assert event_queue is not None
-    assert await event_queue.get() == f"event: error\ndata: {raw_text}\n\n"
+    event_block = await event_queue.get()
+    assert event_block is not None
+    assert event_block.split("\n", 1)[0] == "event: error"
+    assert event_block.endswith("\n\n")
+    original_error = proxy_service.parse_sse_data_json(event_block)
+    assert assert_error_diagnostics(original_error) == raw_payload
     assert await event_queue.get() is None
     finalize.assert_awaited_once()
     finalize_call = finalize.await_args
@@ -24975,7 +25069,15 @@ async def test_process_http_bridge_upstream_text_masks_previous_response_usage_l
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.5",
-        account=cast(Any, SimpleNamespace(id="acc-limited", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-limited",
+                chatgpt_account_id=None,
+                email="acc-limited@example.invalid",
+                status=AccountStatus.ACTIVE,
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state]),
@@ -25173,7 +25275,15 @@ async def test_http_bridge_masks_owner_pinned_quota_error_with_queued_requests(
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.5",
-        account=cast(Any, SimpleNamespace(id="acc-limited", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-limited",
+                chatgpt_account_id=None,
+                email="acc-limited@example.invalid",
+                status=AccountStatus.ACTIVE,
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state, queued_request_state]),
@@ -25273,7 +25383,15 @@ async def test_http_bridge_retire_after_drain_closes_session_on_cancellation(
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.5",
-        account=cast(Any, SimpleNamespace(id="acc-limited", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-limited",
+                chatgpt_account_id=None,
+                email="acc-limited@example.invalid",
+                status=AccountStatus.ACTIVE,
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=close)),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state, queued_request_state]),
@@ -26985,7 +27103,12 @@ async def test_process_http_bridge_upstream_text_masks_missing_custom_tool_outpu
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.4",
-        account=cast(Any, SimpleNamespace(id="acc-1", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-1", chatgpt_account_id=None, email="acc-1@example.invalid", status=AccountStatus.ACTIVE
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state]),
@@ -27063,7 +27186,12 @@ async def test_process_http_bridge_upstream_text_masks_missing_tool_search_outpu
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.4",
-        account=cast(Any, SimpleNamespace(id="acc-1", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-1", chatgpt_account_id=None, email="acc-1@example.invalid", status=AccountStatus.ACTIVE
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state]),
@@ -27153,7 +27281,12 @@ async def test_process_http_bridge_upstream_text_does_not_mask_unmatched_missing
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.4",
-        account=cast(Any, SimpleNamespace(id="acc-1", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-1", chatgpt_account_id=None, email="acc-1@example.invalid", status=AccountStatus.ACTIVE
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state_a, request_state_b]),
@@ -39271,7 +39404,15 @@ def _make_terminal_error_bridge_fixture(
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.4",
-        account=cast(Any, SimpleNamespace(id="acc-1", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-1",
+                chatgpt_account_id=None,
+                email="terminal-error@example.invalid",
+                status=AccountStatus.ACTIVE,
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=deque([request_state]),
@@ -46274,7 +46415,10 @@ async def test_finalize_waits_for_settlement_when_keyed_health_penalties_are_que
     )
     request_state.deferred_keyed_stream_health.append(
         proxy_support_module._DeferredKeyedStreamHealthPenalty(
-            account=cast(Any, SimpleNamespace(id="acc-wait-queued")),
+            account=cast(
+                Any,
+                SimpleNamespace(id="acc-wait-queued", chatgpt_account_id=None, email="acc-wait-queued@example.invalid"),
+            ),
             error={"message": "The usage limit has been reached"},
             code="usage_limit_reached",
         )

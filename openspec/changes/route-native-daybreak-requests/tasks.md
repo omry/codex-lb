@@ -8,18 +8,18 @@
 - [x] 2.4 Support HTTP Responses and compact with mandatory eligible selection, safe retries, ownership, native forwarding and lineage. Reject malformed/duplicate/conflicting/unsupported selectors.
 - [x] 2.5 Update normative specs, context and client documentation.
 
-## 3. Verify and ship
-- [x] 3.1 Complete initial routing, replay, eligibility and migration regression checks, lint/type and OpenSpec validation.
-- [x] 3.2 Build the initial fork wheel with dashboard assets and unchanged dependency pins.
-- [ ] 3.3 Validate the final candidate after the separately approved minimum security dependency updates.
-- [ ] 3.4 Rebuild final wheel/source artifacts from the reviewed commit and verify code, assets and the approved dependency delta.
-- [ ] 3.5 Publish the tested fork patch and prepare a pinned deployment with rollback.
-- [ ] 3.6 Deploy and verify real client acceptance through the existing proxy with one all-accounts key.
+## 3. Finalize on fork main
+- [x] 3.1 Rebase the DBB routing work onto current fork main; preserve upstream interfaces and reparent the unmerged migration to the current single head.
+- [x] 3.2 Pass lint, formatting, typing, strict main specs, migration topology, 111 backend smoke checks and 61 frontend checks after the rebase.
+- [ ] 3.3 Finish the full review loop and final validation for the exact main-based candidate.
+- [ ] 3.4 Open the fork PR and complete its PR review cycle.
 
-## Verification notes
+## Visual evidence
 
-The fork targets v1.25.0-beta.9. The migration graph passes against that release. Routing repairs passed retained independent review; dashboard validation passed 1572 tests in 179 files. These checks preceded the security dependency update.
+`screenshots/before.png` uses the exact fork-main frontend snapshot; `screenshots/after.png` uses the rebased candidate. Both use the repository's synthetic screenshot fixtures at 1440×1100. The capture checks the actual create dialog and verifies that the new toggle is absent before and visible after.
 
-Full validation found security advisories in the unchanged release dependencies. The owner approved minimum security updates as a separate commit. Final validation and the final pinned artifact rebuild remain pending for that updated candidate. The initial wheel is historical evidence and must not be deployed for the updated source.
+## Verification context
 
-An upstream submission would require a separate port to current main.
+The original beta.9 build and review are historical evidence. The current candidate is based on `omry/codex-lb` main at `72630bbfeee9e3b0d9acfb95e2b1e706b8b0188e`. Its unmerged migration follows `20260918_000000_merge_scim_and_overflow_heads`, keeping one upgrade head. It preserves main's newer dependencies alongside the previously approved security updates.
+
+The fork aims to remain compatible with upstream. Fork PRs, local review and validation are in scope. Publication to upstream, merging, releases, installation and deployment are deferred and are not prerequisites for this change's review completion. Native selector delivery by the actual Codex/T3 client remains a separate operational acceptance check.

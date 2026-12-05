@@ -369,3 +369,7 @@ For example, after the original error text:
 A retained failure keeps its originating metadata across retries. Starting another transport attempt clears the capture state, so a WebSocket-to-HTTP fallback that receives no HTTP headers cannot inherit the prior handshake's ID/date. Unauthenticated requests are labelled `unauthenticated` instead of inventing an API-key identity.
 
 See [the requirements](spec.md) for the error transports and passthrough contract. External model-source credentials are outside this feature's scope.
+
+### Model-rejection replay support evidence
+
+The original attempt's formatted diagnostic text stays with its existing retained model-rejection message. For example, if account A rejects a model before response creation and no replacement remains, the returned error keeps A's account identity and socket-handshake request ID. Selecting replacement B still clears A's retained fallback, so B owns a later connection failure. This reuses the current replay state rather than adding another account or header cache.

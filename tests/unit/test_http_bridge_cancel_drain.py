@@ -41,7 +41,15 @@ def _make_http_bridge_session(
             kind=proxy_service.StickySessionKind.CODEX_SESSION,
         ),
         request_model="gpt-5.5",
-        account=cast(Any, SimpleNamespace(id="acc-cancel-drain", status=AccountStatus.ACTIVE)),
+        account=cast(
+            Any,
+            SimpleNamespace(
+                id="acc-cancel-drain",
+                chatgpt_account_id=None,
+                email="cancel-drain@example.invalid",
+                status=AccountStatus.ACTIVE,
+            ),
+        ),
         upstream=cast(UpstreamWebSocket, SimpleNamespace(close=AsyncMock())),
         upstream_control=proxy_service._WebSocketUpstreamControl(),
         pending_requests=pending_requests,

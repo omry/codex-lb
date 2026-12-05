@@ -78,7 +78,7 @@ Responses WebSocket, HTTP Responses (streaming or collected), and compact routes
 
 The toggle defaults off, preserving existing key behavior and the custom profile below. Codex dropping the native flag on custom providers is a separate client issue ([#2580](https://github.com/Soju06/codex-lb/issues/2580)). This feature selects eligible accounts; upstream still checks the requested model and access program.
 
-See the owning [API-key](https://github.com/omry/codex-lb/blob/fix/native-daybreak-routing/openspec/specs/api-keys/spec.md), [account-routing](https://github.com/omry/codex-lb/blob/fix/native-daybreak-routing/openspec/specs/account-routing/spec.md) and [Responses](https://github.com/omry/codex-lb/blob/fix/native-daybreak-routing/openspec/specs/responses-api-compat/spec.md) specifications.
+See the owning [API-key](../openspec/specs/api-keys/spec.md), [account-routing](../openspec/specs/account-routing/spec.md) and [Responses](../openspec/specs/responses-api-compat/spec.md) specifications.
 
 ### Daybreak Blue profile (Trusted Access)
 

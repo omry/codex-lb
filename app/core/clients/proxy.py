@@ -608,6 +608,8 @@ class ProxyResponseError(Exception):
         super().__init__(f"Proxy response error ({status_code})")
         self.status_code = status_code
         self.payload = payload
+        # Keep display diagnostics out of retry and account-health decisions.
+        self.downstream_payload = payload
         self.failure_phase = failure_phase
         self.retryable_same_contract = retryable_same_contract
         self.failure_detail = failure_detail

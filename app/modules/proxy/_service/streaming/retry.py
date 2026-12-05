@@ -598,7 +598,7 @@ class _StreamingRetryMixin:
             # Terminal render of the preserved sanitized transport failure:
             # the client sees the original upstream-unavailable error instead
             # of a misleading generated ``no_accounts`` response.
-            error = _parse_openai_error(exc.payload)
+            error = _parse_openai_error(exc.downstream_payload)
             error_code = (
                 _normalize_error_code(
                     error.code if error else None,
@@ -1061,6 +1061,7 @@ class _StreamingRetryMixin:
                             error_code or "upstream_error",
                             _upstream_error_from_openai(error),
                             account_health_error=retryable_connect_failure,
+                            downstream_error=_upstream_error_from_openai(_parse_openai_error(exc.downstream_payload)),
                         ) from exc
                     raise
 
@@ -1163,12 +1164,15 @@ class _StreamingRetryMixin:
                         )
                     if can_try_other_account:
                         retry_exc = ProxyResponseError(502, openai_error(exc.code, error_message))
+                        retry_exc.downstream_payload = openai_error(
+                            exc.code, str(exc.downstream_error.get("message") or "Upstream error")
+                        )
                         setattr(retry_exc, _POST_REFRESH_TRANSIENT_EXHAUSTED_ATTR, True)
                         raise retry_exc from exc
                     yield format_sse_event(
                         response_failed_event(
                             exc.code,
-                            error_message,
+                            str(exc.downstream_error.get("message") or "Upstream error"),
                             response_id=settlement.response_id or request_id,
                         )
                     )
@@ -1247,7 +1251,7 @@ class _StreamingRetryMixin:
             *,
             account_id: str | None,
         ) -> str:
-            error = _parse_openai_error(exc.payload)
+            error = _parse_openai_error(exc.downstream_payload)
             error_code = (
                 _normalize_error_code(
                     error.code if error else None,
@@ -1774,7 +1778,9 @@ class _StreamingRetryMixin:
                     if propagate_http_errors and last_transient_exc is not None:
                         raise last_transient_exc
                     if last_retryable_stream_error is not None:
-                        error_message = str(last_retryable_stream_error.error.get("message") or "Upstream error")
+                        error_message = str(
+                            last_retryable_stream_error.downstream_error.get("message") or "Upstream error"
+                        )
                         event = response_failed_event(
                             last_retryable_stream_error.code,
                             error_message,
@@ -1856,7 +1862,7 @@ class _StreamingRetryMixin:
                         raise last_transient_exc
                     if last_security_work_retry_error is not None:
                         message = (
-                            last_security_work_retry_error.error.get("message")
+                            last_security_work_retry_error.downstream_error.get("message")
                             or "Security work authorization is required"
                         )
                         event = response_failed_event(
@@ -2433,6 +2439,14 @@ class _StreamingRetryMixin:
                                         error_message,
                                         response_id=failed_response_id,
                                     )
+                                downstream_error = (
+                                    _upstream_error_from_openai(_parse_openai_error(tex.downstream_payload))
+                                    if isinstance(tex, ProxyResponseError)
+                                    else tex.downstream_error
+                                )
+                                event["response"]["error"]["message"] = str(
+                                    downstream_error.get("message") or "Upstream error"
+                                )
                                 if isinstance(tex, ProxyResponseError):
                                     # Downstream visibility forbids replay, but a
                                     # concrete shared HTTP/WebSocket generation
@@ -2890,7 +2904,7 @@ class _StreamingRetryMixin:
                         ):
                             event = response_failed_event(
                                 exc.code,
-                                exc.error.get("message") or "Security work authorization is required",
+                                exc.downstream_error.get("message") or "Security work authorization is required",
                                 response_id=request_id,
                             )
                             yield format_sse_event(event)
@@ -3262,6 +3276,9 @@ class _StreamingRetryMixin:
                                     error_param=error.param_state if error else None,
                                 )
                                 _apply_error_metadata(event["response"]["error"], error)
+                                downstream_error = _parse_openai_error(retry_exc.downstream_payload)
+                                if downstream_error and downstream_error.message:
+                                    event["response"]["error"]["message"] = downstream_error.message
                                 _facade().logger.warning(
                                     "Surfacing post-refresh stream failure without replay "
                                     "request_id=%s account_id=%s code=%s",
@@ -3297,6 +3314,9 @@ class _StreamingRetryMixin:
                                 last_retryable_stream_error = _RetryableStreamError(
                                     settlement.error_code or error_code or "upstream_error",
                                     transient_error_payload,
+                                    downstream_error=_upstream_error_from_openai(
+                                        _parse_openai_error(retry_exc.downstream_payload)
+                                    ),
                                 )
                                 await _release_tracked_stream_lease(current_account_lease)
                                 current_account_lease = None
@@ -3600,9 +3620,10 @@ class _StreamingRetryMixin:
                         )
                     if propagate_http_errors:
                         raise
+                    downstream_error = _parse_openai_error(exc.downstream_payload)
                     event = response_failed_event(
                         error_code,
-                        error_message or "Upstream error",
+                        downstream_error.message if downstream_error and downstream_error.message else "Upstream error",
                         error_type=error_type or "server_error",
                         response_id=request_id,
                         error_param=error_param,
@@ -3652,7 +3673,9 @@ class _StreamingRetryMixin:
                 yield _render_dispatch_transport_error(last_pre_dispatch_transport_error)
                 return
             if last_retryable_stream_error is not None:
-                retries_exhausted_msg = str(last_retryable_stream_error.error.get("message") or "Upstream error")
+                retries_exhausted_msg = str(
+                    last_retryable_stream_error.downstream_error.get("message") or "Upstream error"
+                )
                 event = response_failed_event(
                     last_retryable_stream_error.code,
                     retries_exhausted_msg,

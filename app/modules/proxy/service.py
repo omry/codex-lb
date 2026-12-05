@@ -2295,9 +2295,7 @@ def _partial_output_proxy_error_event_block(
         error.type if error else None,
     )
     error_message = error.message if error else None
-    effective_previous_response_id = previous_response_id or _previous_response_id_from_not_found_message(
-        error_message,
-    )
+    effective_previous_response_id = previous_response_id or _previous_response_id_from_not_found_message(error_message)
     rewritten_error = _rewrite_previous_response_stream_error(
         previous_response_id=effective_previous_response_id,
         preferred_account_id=preferred_account_id,
@@ -2316,9 +2314,10 @@ def _partial_output_proxy_error_event_block(
                 response_id=response_id,
             )
             return format_sse_event(event)
+    downstream_error = _parse_openai_error(exc.downstream_payload)
     event = response_failed_event(
         error_code or default_code,
-        error_message or default_message,
+        downstream_error.message if downstream_error and downstream_error.message else default_message,
         error_type=(error.type if error and error.type else "server_error"),
         response_id=response_id,
         error_param=error.param_state if error else None,

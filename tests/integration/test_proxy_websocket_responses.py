@@ -51,6 +51,7 @@ from app.modules.proxy.capability_routing import (
     REQUIRED_CAPABILITY_HEADER,
     _capability_lineage_unavailable_error,
 )
+from tests.error_diagnostics import assert_error_diagnostics
 
 pytestmark = pytest.mark.integration
 
@@ -951,6 +952,8 @@ def test_codex_provider_profiles_route_before_first_account_attempt(
         selection_requirements.append(require_security_work_authorized)
         account_kind = "cyber" if require_security_work_authorized else "ordinary"
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id=f"acct_profile_{account_kind}",
             security_work_authorized=require_security_work_authorized,
         )
@@ -1570,7 +1573,7 @@ def test_backend_responses_websocket_id_bearing_auth_failure_is_forwarded_withou
             )
             forwarded = json.loads(websocket.receive_text())
 
-    assert forwarded == failure
+    assert assert_error_diagnostics(forwarded) == failure
     assert connect_accounts == ["acct_ws_id_bearing_auth_failure"]
 
 
@@ -4153,7 +4156,9 @@ def test_backend_responses_websocket_echoed_generated_turn_state_reuses_continui
             websocket,
         )
         selections.append({"headers": dict(headers), "key": sticky_key, "kind": sticky_kind})
-        return SimpleNamespace(id=f"acct_generated_echo_{len(selections)}"), upstreams.popleft()
+        return SimpleNamespace(
+            id=f"acct_generated_echo_{len(selections)}", chatgpt_account_id=None, email=None
+        ), upstreams.popleft()
 
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
@@ -4432,7 +4437,9 @@ def test_backend_responses_websocket_reconnect_keeps_session_affinity_with_fresh
             websocket,
         )
         selections.append({"headers": dict(headers), "key": sticky_key, "kind": sticky_kind})
-        return SimpleNamespace(id=f"acct_reconnect_{len(selections)}"), upstreams.popleft()
+        return SimpleNamespace(
+            id=f"acct_reconnect_{len(selections)}", chatgpt_account_id=None, email=None
+        ), upstreams.popleft()
 
     monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
     monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
@@ -5613,7 +5620,9 @@ def test_backend_responses_websocket_injects_interrupted_custom_tool_output_afte
         del self, sticky_key, sticky_kind, prefer_earlier_reset, routing_strategy, model
         del request_state, api_key, client_send_lock, websocket, reallocate_sticky, sticky_max_age_seconds
         del headers
-        return SimpleNamespace(id=f"acct_ws_custom_interrupt_{case_id}"), fake_upstream
+        return SimpleNamespace(
+            id=f"acct_ws_custom_interrupt_{case_id}", chatgpt_account_id=None, email=None
+        ), fake_upstream
 
     async def fake_write_request_log(self, **kwargs):
         del self, kwargs
@@ -6073,7 +6082,10 @@ def test_v1_responses_websocket_masks_short_previous_response_not_found_without_
 
     assert failed_2["type"] == "response.failed"
     assert failed_2["response"]["error"]["code"] == "stream_incomplete"
-    assert failed_2["response"]["error"]["message"] == "Upstream websocket closed before response.completed"
+    assert (
+        assert_error_diagnostics(failed_2["response"]["error"]["message"])
+        == "Upstream websocket closed before response.completed"
+    )
     assert "previous_response_not_found" not in json.dumps(failed_2)
     assert "resp_ws_prev_anchor" not in json.dumps(failed_2)
     assert connect_count == 1
@@ -6573,7 +6585,10 @@ def test_v1_responses_websocket_masks_invalid_request_previous_response_not_foun
 
     assert failed_2["type"] == "response.failed"
     assert failed_2["response"]["error"]["code"] == "stream_incomplete"
-    assert failed_2["response"]["error"]["message"] == "Upstream websocket closed before response.completed"
+    assert (
+        assert_error_diagnostics(failed_2["response"]["error"]["message"])
+        == "Upstream websocket closed before response.completed"
+    )
     assert "previous_response_not_found" not in json.dumps(failed_2)
     assert "resp_ws_prev_anchor" not in json.dumps(failed_2)
     assert connect_count == 1
@@ -9473,7 +9488,9 @@ def test_backend_responses_websocket_keeps_downstream_open_after_clean_upstream_
             websocket,
         )
         connect_models.append(model)
-        return SimpleNamespace(id=f"acct_ws_proxy_{len(connect_models)}"), upstreams[len(connect_models) - 1]
+        return SimpleNamespace(
+            id=f"acct_ws_proxy_{len(connect_models)}", chatgpt_account_id=None, email=None
+        ), upstreams[len(connect_models) - 1]
 
     async def fake_write_request_log(self, **kwargs):
         del self, kwargs
@@ -9843,7 +9860,7 @@ def test_backend_responses_websocket_reconnects_after_account_health_failure(app
         )
         upstream = upstreams[len(connect_models)]
         connect_models.append(model)
-        return SimpleNamespace(id=f"acct_ws_proxy_{len(connect_models)}"), upstream
+        return SimpleNamespace(id=f"acct_ws_proxy_{len(connect_models)}", chatgpt_account_id=None, email=None), upstream
 
     async def fake_handle_stream_error(self, account, error, code, **_kwargs):
         del self, account, error
@@ -10009,7 +10026,7 @@ def test_backend_responses_websocket_transparently_retries_precreated_usage_limi
         )
         upstream = upstreams[len(connect_models)]
         connect_models.append(model)
-        return SimpleNamespace(id=f"acct_ws_proxy_{len(connect_models)}"), upstream
+        return SimpleNamespace(id=f"acct_ws_proxy_{len(connect_models)}", chatgpt_account_id=None, email=None), upstream
 
     async def fake_handle_stream_error(self, account, error, code, **_kwargs):
         del self, account, error
@@ -10146,7 +10163,7 @@ def test_backend_responses_websocket_transparently_retries_precreated_error_usag
         )
         upstream = upstreams[len(connect_models)]
         connect_models.append(model)
-        return SimpleNamespace(id=f"acct_ws_proxy_{len(connect_models)}"), upstream
+        return SimpleNamespace(id=f"acct_ws_proxy_{len(connect_models)}", chatgpt_account_id=None, email=None), upstream
 
     async def fake_handle_stream_error(self, account, error, code, **_kwargs):
         del self, account, error
@@ -10290,7 +10307,7 @@ def test_backend_responses_websocket_retries_stale_account_model_route_on_anothe
         index = len(connect_models)
         connect_models.append(model)
         excluded_snapshots.append(set(request_state.excluded_account_ids))
-        return SimpleNamespace(id=account_ids[index]), upstreams[index]
+        return SimpleNamespace(id=account_ids[index], chatgpt_account_id=None, email=None), upstreams[index]
 
     async def fake_handle_stream_error(self, account, error, code, **_kwargs):
         del self, account, error
@@ -10447,7 +10464,10 @@ def test_backend_responses_websocket_previous_response_usage_limit_returns_upstr
 
     assert event["type"] == "response.failed"
     assert event["response"]["error"]["code"] == "upstream_unavailable"
-    assert event["response"]["error"]["message"] == "Previous response owner account is unavailable; retry later."
+    assert (
+        assert_error_diagnostics(event["response"]["error"]["message"])
+        == "Previous response owner account is unavailable; retry later."
+    )
     assert connect_models == ["gpt-5.1"]
     assert captured_preferred_accounts == ["acct_ws_proxy_owner"]
     assert handled_error_codes == ["usage_limit_reached"]
@@ -10655,7 +10675,7 @@ def test_backend_responses_websocket_usage_limit_frame_benches_the_account_witho
         connect_models.append(model)
         if len(connect_models) == 1:
             del client_send_lock, websocket
-            return SimpleNamespace(id="acct_ws_frame_limit_1"), first_upstream
+            return SimpleNamespace(id="acct_ws_frame_limit_1", chatgpt_account_id=None, email=None), first_upstream
         async with client_send_lock:
             await websocket.send_text(
                 json.dumps(
@@ -10792,7 +10812,7 @@ def test_backend_responses_websocket_usage_limit_frame_after_a_visible_event_sti
             websocket,
         )
         connect_models.append(model)
-        return SimpleNamespace(id="acct_ws_frame_visible_1"), first_upstream
+        return SimpleNamespace(id="acct_ws_frame_visible_1", chatgpt_account_id=None, email=None), first_upstream
 
     async def fake_handle_stream_error(self, account, error, code, **_kwargs):
         del self, account, error
@@ -10898,7 +10918,7 @@ def test_backend_responses_websocket_unrelated_frame_without_a_code_leaves_the_a
             websocket,
         )
         connect_models.append(model)
-        return SimpleNamespace(id="acct_ws_frame_safety_1"), first_upstream
+        return SimpleNamespace(id="acct_ws_frame_safety_1", chatgpt_account_id=None, email=None), first_upstream
 
     async def fake_handle_stream_error(self, account, error, code, **_kwargs):
         del self, account, error
@@ -12195,6 +12215,8 @@ def test_backend_responses_websocket_trusted_capability_routes_before_first_acco
         selection_requirements.append(require_security_work_authorized)
         account_kind = "cyber" if require_security_work_authorized else "ordinary"
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id=f"acct_ws_capability_{account_kind}",
             security_work_authorized=require_security_work_authorized,
         )
@@ -12360,6 +12382,8 @@ def test_backend_responses_websocket_trusted_capability_survives_session_reconne
         del self, deadline, request_state, _kwargs
         selection_requirements.append(require_security_work_authorized)
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id=f"acct_ws_capability_session_{len(selection_requirements)}",
             security_work_authorized=require_security_work_authorized,
         )
@@ -12496,6 +12520,8 @@ def test_backend_responses_websocket_trusted_capability_survives_response_only_r
         del self, deadline, request_state, _kwargs
         selection_requirements.append(require_security_work_authorized)
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id="acct_ws_capability_response",
             security_work_authorized=require_security_work_authorized,
         )
@@ -12614,6 +12640,8 @@ def test_backend_responses_websocket_capability_response_lineage_write_failure_f
         del self, deadline, request_state, _kwargs
         selection_requirements.append(require_security_work_authorized)
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id="acct_ws_capability_response_write_failure",
             security_work_authorized=True,
         )
@@ -13124,6 +13152,8 @@ def test_direct_responses_websocket_rejects_capability_carrier_on_unsupported_fr
         del self, deadline, _kwargs
         assert require_security_work_authorized is False
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id="acct_ws_capability_wrong_frame",
             security_work_authorized=False,
         )
@@ -13276,6 +13306,8 @@ def test_backend_responses_websocket_trusted_capability_inheritance_retires_idle
         account_kind = "cyber" if require_security_work_authorized else "ordinary"
         account_index = selection_requirements.count(require_security_work_authorized)
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id=f"acct_ws_capability_{account_kind}_{account_index}",
             # An ordinary selection may happen to land on a capable account.
             # Socket reuse must follow the selection contract, not this flag.
@@ -13431,6 +13463,8 @@ def test_backend_responses_websocket_revalidates_required_socket_after_grant_rev
         del self, deadline, request_state, _kwargs
         selection_requirements.append(require_security_work_authorized)
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id=f"acct_ws_capability_revocation_{len(selection_requirements)}",
             security_work_authorized=True,
         )
@@ -13569,6 +13603,8 @@ def test_backend_responses_websocket_capability_revalidation_error_releases_fram
         del self, deadline, request_state, _kwargs
         selection_requirements.append(require_security_work_authorized)
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id="acct_ws_capability_revalidation_error",
             security_work_authorized=True,
         )
@@ -13716,6 +13752,8 @@ def test_backend_responses_websocket_trusted_capability_pending_conflict_keeps_o
         account_kind = "cyber" if require_security_work_authorized else "ordinary"
         account_index = selection_requirements.count(require_security_work_authorized)
         return SimpleNamespace(
+            email=None,
+            chatgpt_account_id=None,
             id=f"acct_ws_capability_conflict_{account_kind}_{account_index}",
             # This socket was selected under the ordinary contract even though
             # the selected account itself currently has the capability grant.
@@ -13987,7 +14025,9 @@ class _TwoAccountWebSocketFailover:
                 )
                 return None, None
             failover.connect_accounts.append(selected_account_id)
-            return SimpleNamespace(id=selected_account_id), failover.upstreams_by_account[selected_account_id].popleft()
+            return SimpleNamespace(
+                id=selected_account_id, chatgpt_account_id=None, email=None
+            ), failover.upstreams_by_account[selected_account_id].popleft()
 
         async def spy_handle_stream_error(self, account, error, code, http_status=None):
             failover.stream_errors.append((account.id, code))
